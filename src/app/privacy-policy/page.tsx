@@ -14,10 +14,10 @@ export default function Page() {
     <Section id="document" eyebrow="Legal" headline="Privacy Policy" subheadline={<p>Last updated on March 2, 2026.</p>}>
       <div className="mx-auto max-w-4xl space-y-6">
         <p className="text-base/7 text-[#4f6781]">
-          DATEL Software Solutions, LLC ("DATEL," "we," "us," or "our") respects your privacy and is committed to
+          DATEL Software Solutions, LLC (&quot;DATEL,&quot; &quot;we,&quot; &quot;us,&quot; or &quot;our&quot;) respects your privacy and is committed to
           protecting your personal information. This Privacy Policy describes, in general terms, how we collect, use,
           store, and protect information when you interact with our websites, products, or services (collectively, the
-          "Services").
+          &quot;Services&quot;).
         </p>
 
         <div>
@@ -70,8 +70,8 @@ export default function Page() {
             information under applicable laws.
           </p>
           <p className="mt-3 text-base/7 text-[#4f6781]">
-            We may update this Privacy Policy from time to time. Any changes will be reflected by updating the "Last
-            updated" date at the top of this page. Continued use of the Services after any changes indicates acceptance
+            We may update this Privacy Policy from time to time. Any changes will be reflected by updating the &quot;Last
+            updated&quot; date at the top of this page. Continued use of the Services after any changes indicates acceptance
             of the updated policy.
           </p>
           <p className="mt-3 text-base/7 text-[#4f6781]">If you have any questions about this Privacy Policy, please contact us at:</p>

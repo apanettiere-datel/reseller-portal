@@ -2,6 +2,7 @@
 
 import { Button } from '@/components/elements/button'
 import { getApiUrl } from '@/lib/public-api'
+import { setPortalSessionIdentity } from '@/lib/portal-session'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { FormEvent, useState } from 'react'
 
@@ -54,6 +55,13 @@ export function LoginSection() {
       if (!response.ok) {
         const message = payload && 'error' in payload ? payload.error : 'Unable to sign in right now.'
         throw new Error(message)
+      }
+
+      if (payload && 'ok' in payload) {
+        setPortalSessionIdentity({
+          loginId: username,
+          role: payload.role,
+        })
       }
 
       setPassword('')

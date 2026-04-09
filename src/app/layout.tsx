@@ -1,6 +1,7 @@
-import { ButtonLink, SoftButtonLink } from '@/components/elements/button'
 import { Main } from '@/components/elements/main'
 import { MobileNavAutoClose } from '@/components/elements/mobile-nav-auto-close'
+import { PortalNavbarLinks } from '@/components/elements/portal-navbar-links'
+import { PortalSessionActions } from '@/components/elements/portal-session-actions'
 import {
   FooterCategory,
   FooterLink,
@@ -125,6 +126,7 @@ export default function RootLayout({
                   <NavbarMenu label="Solutions" items={solutionsMenu} panelClassName="w-[32rem]" />
                   <NavbarMenu label="Company" items={companyMenu} panelClassName="w-64" />
                   <NavbarMenu label="Contact" items={contactMenu} panelClassName="w-[30rem]" />
+                  <PortalNavbarLinks />
 
                   <NavbarMobileMenuGroup title="Product" items={productMenu.map((item) => ({ name: item.name, href: item.href }))} />
                   <NavbarMobileMenuGroup title="Solutions" items={solutionsMenu.map((item) => ({ name: item.name, href: item.href }))} />
@@ -145,12 +147,7 @@ export default function RootLayout({
               }
               actions={
                 <>
-                  <ButtonLink href="/login" color="light" className="hidden xl:inline-flex">
-                    Portal Login
-                  </ButtonLink>
-                  <SoftButtonLink href="/schedule-demo" className="hidden xl:inline-flex">
-                    Request demo
-                  </SoftButtonLink>
+                  <PortalSessionActions />
                 </>
               }
             />

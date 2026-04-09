@@ -2,8 +2,15 @@
 
 import { Button } from '@/components/elements/button'
 import { Container } from '@/components/elements/container'
-import { estimateSiteBundleCosts } from '@/lib/cloudsweet-pricing'
+import { MotionReveal } from '@/components/elements/motion'
+import {
+  estimateSiteBundleCosts,
+  estimateStorageMonthlyCost,
+  estimateTranscriptionMonthlyCost,
+} from '@/lib/cloudsweet-pricing'
 import { getApiUrl } from '@/lib/public-api'
+import Link from 'next/link'
+import { usePathname, useRouter, useSearchParams } from 'next/navigation'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 
 type UsagePeriod = {
@@ -16,11 +23,15 @@ type UsagePeriod = {
 type UsageAggregate = {
   transcription_seconds: number
   transcription_hours: number
-  estimated_transcription_cost: number
+  estimated_transcription_cost?: number
+  bundle_base?: number
+  bundle_base_rec?: number
+  bundle_full_ai?: number
+  estimated_billing?: number
   period_recording: {
     recording_seconds: number
     recording_hours: number
-    estimated_recording_cost: number
+    estimated_recording_cost?: number
   }
   current_storage: {
     total_recordings: number
@@ -28,7 +39,7 @@ type UsageAggregate = {
     total_duration_hours: number
     ave_daily_recordings: number
     stats_last_updated: string | null
-    estimated_storage_cost: number
+    estimated_storage_cost?: number
   }
 }
 
@@ -36,12 +47,16 @@ type UsageSite = {
   site_id: number
   customer_name: string
   display_name: string
-  domain: string
+  domain: string | null
   enabled: boolean
   billing_user_count?: number
+  base_cost?: number
+  base_rec_cost?: number
+  full_ai_cost?: number
+  estimated_billing?: number
   transcription_seconds: number
   transcription_hours: number
-  estimated_transcription_cost: number
+  estimated_transcription_cost?: number
   period_recording: UsageAggregate['period_recording']
   current_storage: UsageAggregate['current_storage']
 }
@@ -74,8 +89,41 @@ type UsageError = {
   error: string
 }
 
-type ExportFormat = 'excel' | 'pdf'
+type LoginAsPayload = {
+  token: string
+  login_type?: string
+  site_id: number
+  expires_in?: number
+  role?: string
+  image_url?: string
+  favicon_url?: string
+  favicon_text?: string
+  costing_enabled?: boolean
+  recording_enabled?: boolean
+  call_handling_metrics_enabled?: boolean
+  real_time_licenses?: number
+  legacy_cr?: boolean
+  site_display_name?: string
+  ai_analytics_enabled?: number | boolean
+  ai_license_count?: number
+  user_permissions?: Record<string, unknown>
+}
+
+type CloudSweetUserPermissions = Record<string, unknown> & {
+  allowed_features: unknown[]
+  allowed_hgs: unknown[]
+  allowed_egs: unknown[]
+  allowed_exts: unknown[]
+}
+
+type LoginAsError = {
+  error: string
+}
+
+type ExportFormat = 'excel'
 type UsageFilterMode = 'month' | 'ytd' | 'custom'
+type DashboardTab = 'usage' | 'pricing' | 'sites' | 'training'
+type SiteStatusFilter = 'all' | 'enabled' | 'disabled'
 
 type UsageFilter = {
   mode: UsageFilterMode
@@ -151,35 +199,85 @@ function formatInteger(value: number) {
   return value.toLocaleString()
 }
 
-function getAggregateEstimatedBilling(aggregate: UsageAggregate) {
-  return aggregate.estimated_transcription_cost + aggregate.period_recording.estimated_recording_cost + aggregate.current_storage.estimated_storage_cost
+function parseMoney(value: unknown, fallback = 0) {
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : fallback
 }
 
-function getSiteEstimatedBilling(site: UsageSite) {
-  return site.estimated_transcription_cost + site.period_recording.estimated_recording_cost + site.current_storage.estimated_storage_cost
+type SitePricingTotals = {
+  domainBase: number
+  domainPlusRecording: number
+  fullAiSuite: number
+  usageOnly: number
+  estimatedTranscriptionCost: number
+  estimatedRecordingCost: number
+  estimatedStorageCost: number
 }
 
-function getSiteBundlePricing(site: UsageSite) {
-  return estimateSiteBundleCosts({
+function getSitePricingTotals(site: UsageSite): SitePricingTotals {
+  const bundle = estimateSiteBundleCosts({
     users: Number(site.billing_user_count ?? 0),
     transcriptionHours: site.transcription_hours,
     storageHours: site.current_storage.total_duration_hours,
   })
+
+  const estimatedTranscriptionCost = parseMoney(site.estimated_transcription_cost, estimateTranscriptionMonthlyCost(site.transcription_hours))
+  const estimatedRecordingCost = parseMoney(
+    site.period_recording.estimated_recording_cost,
+    estimateStorageMonthlyCost(site.period_recording.recording_hours),
+  )
+  const estimatedStorageCost = parseMoney(
+    site.current_storage.estimated_storage_cost,
+    estimateStorageMonthlyCost(site.current_storage.total_duration_hours),
+  )
+
+  return {
+    domainBase: parseMoney(site.base_cost, bundle.domainBase),
+    domainPlusRecording: parseMoney(site.base_rec_cost, bundle.domainPlusRecording),
+    fullAiSuite: parseMoney(site.full_ai_cost, bundle.fullAiSuite),
+    usageOnly: parseMoney(site.estimated_billing, estimatedTranscriptionCost + estimatedRecordingCost + estimatedStorageCost),
+    estimatedTranscriptionCost,
+    estimatedRecordingCost,
+    estimatedStorageCost,
+  }
 }
 
-function getBundleTotalsForSites(sites: UsageSite[]) {
+function summarizeSitePricing(sites: UsageSite[]) {
   return sites.reduce(
-    (totals, site) => {
-      const bundle = getSiteBundlePricing(site)
-      return {
-        domainBase: totals.domainBase + bundle.domainBase,
-        domainPlusRecording: totals.domainPlusRecording + bundle.domainPlusRecording,
-        fullAiSuite: totals.fullAiSuite + bundle.fullAiSuite,
-        customQuoteSites: totals.customQuoteSites + (bundle.hasTier ? 0 : 1),
-      }
+    (acc, site) => {
+      const siteTotals = getSitePricingTotals(site)
+      acc.domainBase += siteTotals.domainBase
+      acc.domainPlusRecording += siteTotals.domainPlusRecording
+      acc.fullAiSuite += siteTotals.fullAiSuite
+      acc.usageOnly += siteTotals.usageOnly
+      acc.estimatedTranscriptionCost += siteTotals.estimatedTranscriptionCost
+      acc.estimatedRecordingCost += siteTotals.estimatedRecordingCost
+      acc.estimatedStorageCost += siteTotals.estimatedStorageCost
+      return acc
     },
-    { domainBase: 0, domainPlusRecording: 0, fullAiSuite: 0, customQuoteSites: 0 },
+    {
+      domainBase: 0,
+      domainPlusRecording: 0,
+      fullAiSuite: 0,
+      usageOnly: 0,
+      estimatedTranscriptionCost: 0,
+      estimatedRecordingCost: 0,
+      estimatedStorageCost: 0,
+    },
   )
+}
+
+function getSiteEstimatedBilling(site: UsageSite) {
+  return getSitePricingTotals(site).usageOnly
+}
+
+function getSiteBundleTotals(site: UsageSite) {
+  const siteTotals = getSitePricingTotals(site)
+  return {
+    domainBase: siteTotals.domainBase,
+    domainPlusRecording: siteTotals.domainPlusRecording,
+    fullAiSuite: siteTotals.fullAiSuite,
+  }
 }
 
 function resolveDownloadName(contentDisposition: string | null, fallback: string) {
@@ -198,15 +296,341 @@ function resolveDownloadName(contentDisposition: string | null, fallback: string
   return plainMatch && plainMatch[1] ? plainMatch[1].trim() : fallback
 }
 
+function setLoginQueryParam(url: URL, key: string, value: unknown) {
+  if (value === undefined || value === null) return
+  if (typeof value === 'object') {
+    try {
+      url.searchParams.set(key, JSON.stringify(value))
+    } catch {
+      // Ignore non-serializable values.
+    }
+    return
+  }
+
+  url.searchParams.set(key, String(value))
+}
+
+function normalizeUserPermissions(value: unknown): CloudSweetUserPermissions {
+  const source: Record<string, unknown> =
+    value && typeof value === 'object' && !Array.isArray(value) ? { ...(value as Record<string, unknown>) } : {}
+
+  const asArray = (key: string) => (Array.isArray(source[key]) ? (source[key] as unknown[]) : [])
+
+  return {
+    ...source,
+    allowed_features: asArray('allowed_features'),
+    allowed_hgs: asArray('allowed_hgs'),
+    allowed_egs: asArray('allowed_egs'),
+    allowed_exts: asArray('allowed_exts'),
+  }
+}
+
+function buildCustomerSiteLoginUrl(domain: string | null, payload: LoginAsPayload) {
+  const normalizedDomain = String(domain ?? '').trim()
+  const configuredBaseOverride = String(process.env.NEXT_PUBLIC_CLOUDSWEET_LOGIN_BASE_URL ?? '').trim()
+  const effectiveBase = configuredBaseOverride || normalizedDomain
+  if (!effectiveBase) return null
+  const configuredLoginPath = String(process.env.NEXT_PUBLIC_CLOUDSWEET_LOGIN_PATH ?? '').trim()
+  const loginPath = configuredLoginPath ? (configuredLoginPath.startsWith('/') ? configuredLoginPath : `/${configuredLoginPath}`) : '/login'
+
+  const hasProtocol = effectiveBase.startsWith('http://') || effectiveBase.startsWith('https://')
+  const isLocalHost =
+    /^localhost(?::\d+)?(?:\/.*)?$/i.test(effectiveBase) || /^127\.0\.0\.1(?::\d+)?(?:\/.*)?$/i.test(effectiveBase)
+  const candidate = hasProtocol ? effectiveBase : isLocalHost ? `http://${effectiveBase}` : `https://${effectiveBase}`
+
+  try {
+    const url = new URL(candidate)
+    if (loginPath) {
+      url.pathname = loginPath
+    }
+    setLoginQueryParam(url, 'token', payload.token)
+    setLoginQueryParam(url, 'login_type', payload.login_type || 'clsw')
+    setLoginQueryParam(url, 'site_id', payload.site_id)
+    setLoginQueryParam(url, 'expires_in', payload.expires_in)
+    setLoginQueryParam(url, 'role', payload.role)
+    setLoginQueryParam(url, 'image_url', payload.image_url)
+    setLoginQueryParam(url, 'favicon_url', payload.favicon_url)
+    setLoginQueryParam(url, 'favicon_text', payload.favicon_text)
+    setLoginQueryParam(url, 'costing_enabled', payload.costing_enabled)
+    setLoginQueryParam(url, 'recording_enabled', payload.recording_enabled)
+    setLoginQueryParam(url, 'call_handling_metrics_enabled', payload.call_handling_metrics_enabled)
+    setLoginQueryParam(url, 'real_time_licenses', payload.real_time_licenses)
+    setLoginQueryParam(url, 'legacy_cr', payload.legacy_cr)
+    setLoginQueryParam(url, 'site_display_name', payload.site_display_name)
+    setLoginQueryParam(url, 'ai_analytics_enabled', payload.ai_analytics_enabled)
+    setLoginQueryParam(url, 'ai_license_count', payload.ai_license_count)
+    setLoginQueryParam(url, 'user_permissions', normalizeUserPermissions(payload.user_permissions))
+    return url.toString()
+  } catch {
+    return null
+  }
+}
+
+const HAS_LOGIN_BASE_OVERRIDE = String(process.env.NEXT_PUBLIC_CLOUDSWEET_LOGIN_BASE_URL ?? '').trim().length > 0
+
+function isLocalHostName(hostname: string) {
+  const normalized = String(hostname || '').trim().toLowerCase()
+  return normalized === 'localhost' || normalized === '127.0.0.1'
+}
+
+function primeLocalCustomerAuthCookies(token: string, loginType: string, maxAgeSeconds: number) {
+  if (typeof document === 'undefined') return
+
+  const tokenCookieName = String(process.env.NEXT_PUBLIC_CLOUDSWEET_TOKEN_COOKIE_NAME ?? 'clsw_token').trim() || 'clsw_token'
+  const loginTypeCookieName = String(process.env.NEXT_PUBLIC_CLOUDSWEET_LOGIN_TYPE_COOKIE_NAME ?? 'clsw_login_type').trim() || 'clsw_login_type'
+  const safeMaxAge = Number.isFinite(maxAgeSeconds) && maxAgeSeconds > 0 ? Math.floor(maxAgeSeconds) : 3600
+
+  document.cookie = `${encodeURIComponent(tokenCookieName)}=${encodeURIComponent(token)}; path=/; max-age=${safeMaxAge}; samesite=lax`
+  document.cookie = `${encodeURIComponent(loginTypeCookieName)}=${encodeURIComponent(loginType || 'clsw')}; path=/; max-age=${safeMaxAge}; samesite=lax`
+}
+
+function normalizeDashboardTab(value: string | null): DashboardTab {
+  const normalized = String(value ?? '').trim().toLowerCase()
+  if (normalized === 'pricing') return 'pricing'
+  if (normalized === 'sites') return 'sites'
+  if (normalized === 'training') return 'training'
+  return 'usage'
+}
+
+function normalizeSiteSearchValue(value: string) {
+  return String(value || '').trim().toLowerCase()
+}
+
+function siteMatchesFilter(site: UsageSite, searchValue: string, statusFilter: SiteStatusFilter) {
+  if (statusFilter === 'enabled' && !site.enabled) return false
+  if (statusFilter === 'disabled' && site.enabled) return false
+  if (!searchValue) return true
+
+  const haystack = [site.customer_name, site.display_name, site.domain, String(site.site_id)].join(' ').toLowerCase()
+  return haystack.includes(searchValue)
+}
+
+function escapeHtml(value: string) {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+type LaunchWindowState = 'loading' | 'error'
+
+function buildLaunchWindowMarkup(input: {
+  state: LaunchWindowState
+  title: string
+  message: string
+  siteName?: string
+}) {
+  const safeTitle = escapeHtml(input.title)
+  const safeMessage = escapeHtml(input.message)
+  const safeSiteName = input.siteName ? escapeHtml(input.siteName) : ''
+  const statusLabel = input.state === 'loading' ? 'Preparing secure login...' : 'Launch failed'
+  const statusBadgeClass = input.state === 'loading' ? 'status-row status-loading' : 'status-row status-error'
+  const spinnerMarkup =
+    input.state === 'loading'
+      ? '<span class="spinner" aria-hidden="true"></span>'
+      : '<span class="error-indicator" aria-hidden="true">!</span>'
+  const helpText =
+    input.state === 'loading'
+      ? 'This usually takes only a few seconds.'
+      : 'Please return to the reseller portal and try again.'
+
+  return `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>${safeTitle}</title>
+    <style>
+      :root {
+        --brand-blue: #015596;
+        --brand-navy: #123458;
+        --brand-teal: #0e7c86;
+        --text-muted: #4f6781;
+        --text-soft: #6f8197;
+        --line: #d7e4ee;
+        --surface: #ffffff;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        padding: 24px;
+        background: radial-gradient(circle at 20% 0%, #f7fcfa 0%, #f4f8fb 45%, #eef4f8 100%);
+        color: var(--brand-navy);
+        font-family: "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+      }
+      .card {
+        width: min(560px, 100%);
+        border: 1px solid var(--line);
+        border-radius: 20px;
+        background: rgba(255, 255, 255, 0.96);
+        box-shadow: 0 24px 56px rgb(18 52 88 / 10%);
+        padding: 28px;
+      }
+      .eyebrow {
+        margin: 0;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.11em;
+        text-transform: uppercase;
+        color: var(--brand-teal);
+      }
+      h1 {
+        margin: 10px 0 8px;
+        font-size: clamp(26px, 5vw, 34px);
+        line-height: 1.15;
+        color: var(--brand-blue);
+      }
+      p {
+        margin: 0;
+      }
+      .message {
+        color: var(--text-muted);
+        font-size: 15px;
+        line-height: 1.7;
+      }
+      .site-pill {
+        margin-top: 16px;
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        border-radius: 999px;
+        border: 1px solid var(--line);
+        background: #f8fbfe;
+        padding: 6px 12px;
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--brand-navy);
+      }
+      .site-pill::before {
+        content: "";
+        width: 8px;
+        height: 8px;
+        border-radius: 999px;
+        background: var(--brand-teal);
+      }
+      .status-row {
+        margin-top: 18px;
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        border-radius: 999px;
+        padding: 8px 14px;
+        font-size: 13px;
+        font-weight: 700;
+      }
+      .status-loading {
+        border: 1px solid #c6e0e4;
+        background: #f0faf8;
+        color: #0e6d76;
+      }
+      .status-error {
+        border: 1px solid #efc2b8;
+        background: #fff3ef;
+        color: #a6452e;
+      }
+      .spinner {
+        width: 18px;
+        height: 18px;
+        border-radius: 999px;
+        border: 3px solid #d7e4ee;
+        border-top-color: var(--brand-teal);
+        animation: spin 0.85s linear infinite;
+      }
+      .error-indicator {
+        width: 18px;
+        height: 18px;
+        border-radius: 999px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        border: 1px solid #efc2b8;
+        font-size: 11px;
+        line-height: 1;
+      }
+      .help {
+        margin-top: 10px;
+        color: var(--text-soft);
+        font-size: 12px;
+      }
+      @keyframes spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <p class="eyebrow">Reseller Portal</p>
+      <h1>${safeTitle}</h1>
+      <p class="message">${safeMessage}</p>
+      ${safeSiteName ? `<p class="site-pill">${safeSiteName}</p>` : ''}
+      <div class="${statusBadgeClass}">
+        ${spinnerMarkup}
+        <span>${statusLabel}</span>
+      </div>
+      <p class="help">${helpText}</p>
+    </main>
+  </body>
+</html>`
+}
+
+type PricingPdfDocument = {
+  title: string
+  summary: string
+  filePath: string
+  fileName: string
+}
+
+const PRICING_PDF_DOCUMENTS: PricingPdfDocument[] = [
+  {
+    title: 'DATEL CloudSWEET Pricing',
+    summary: 'Per-domain tiers, recording/storage costs, transcription, and partner pricing references.',
+    filePath: '/docs/DATEL_CloudSWEET_Pricing.pdf',
+    fileName: 'DATEL_CloudSWEET_Pricing.pdf',
+  },
+  {
+    title: 'Premium Partner Program',
+    summary: 'Premium partner baseline terms, domain minimums, and aggregate usage billing.',
+    filePath: '/docs/Premium_Partner.pdf',
+    fileName: 'Premium_Partner.pdf',
+  },
+]
+
+const TRAINING_VIDEO_IDS = [
+  String(process.env.NEXT_PUBLIC_TRAINING_VIDEO_1_ID ?? '').trim(),
+  String(process.env.NEXT_PUBLIC_TRAINING_VIDEO_2_ID ?? '').trim(),
+  String(process.env.NEXT_PUBLIC_TRAINING_VIDEO_3_ID ?? '').trim(),
+].filter(Boolean)
+
 export function DashboardHomeSection() {
+  const router = useRouter()
+  const pathname = usePathname()
+  const searchParams = useSearchParams()
+  const [activeTab, setActiveTab] = useState<DashboardTab>(() => normalizeDashboardTab(searchParams.get('tab')))
   const [loading, setLoading] = useState(true)
   const [exporting, setExporting] = useState<ExportFormat | null>(null)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
+  const [siteLaunchError, setSiteLaunchError] = useState<string | null>(null)
+  const [launchingSiteId, setLaunchingSiteId] = useState<number | null>(null)
   const [data, setData] = useState<UsagePayload | null>(null)
   const [filterMode, setFilterMode] = useState<UsageFilterMode>('month')
   const [monthInput, setMonthInput] = useState(getCurrentMonthValue())
   const [customStartInput, setCustomStartInput] = useState(`${new Date().getFullYear()}-01-01`)
   const [customEndInput, setCustomEndInput] = useState(getTodayDateValue())
+  const [siteSearchInput, setSiteSearchInput] = useState('')
+  const [siteStatusFilter, setSiteStatusFilter] = useState<SiteStatusFilter>('all')
+  const [siteResellerFilter, setSiteResellerFilter] = useState('all')
+  const [pricingSearchInput, setPricingSearchInput] = useState('')
+  const [pricingStatusFilter, setPricingStatusFilter] = useState<SiteStatusFilter>('all')
+  const [pricingResellerFilter, setPricingResellerFilter] = useState('all')
   const [appliedFilter, setAppliedFilter] = useState<UsageFilter>({
     mode: 'month',
     billingMonth: getCurrentMonthValue(),
@@ -260,6 +684,13 @@ export function DashboardHomeSection() {
     return data.scope === 'admin' ? data.grand_total : data.total
   }, [data])
 
+  const allSites = useMemo(() => {
+    if (!data) return []
+    return data.scope === 'admin' ? data.resellers.flatMap((reseller) => reseller.sites) : data.sites
+  }, [data])
+
+  const allPricingTotals = useMemo(() => summarizeSitePricing(allSites), [allSites])
+
   const adminRollupCounts = useMemo(() => {
     if (!data || data.scope !== 'admin') return null
     const totalSites = data.resellers.reduce((count, reseller) => count + reseller.sites.length, 0)
@@ -269,18 +700,103 @@ export function DashboardHomeSection() {
     }
   }, [data])
 
-  const allVisibleSites = useMemo(() => {
-    if (!data) return [] as UsageSite[]
-    if (data.scope === 'admin') return data.resellers.flatMap((reseller) => reseller.sites)
-    return data.sites
-  }, [data])
-
-  const allBundleTotals = useMemo(() => getBundleTotalsForSites(allVisibleSites), [allVisibleSites])
+  const allBundleTotals = useMemo(
+    () => ({
+      domainBase: allPricingTotals.domainBase,
+      domainPlusRecording: allPricingTotals.domainPlusRecording,
+      fullAiSuite: allPricingTotals.fullAiSuite,
+    }),
+    [allPricingTotals],
+  )
 
   const resellerBundleTotals = useMemo(() => {
     if (!data || data.scope !== 'reseller') return null
-    return getBundleTotalsForSites(data.sites)
+    return summarizeSitePricing(data.sites)
   }, [data])
+
+  const adminResellerIds = useMemo(() => {
+    if (!data || data.scope !== 'admin') return []
+    return data.resellers.map((reseller) => reseller.reseller_id)
+  }, [data])
+
+  const normalizedSiteSearch = useMemo(() => normalizeSiteSearchValue(siteSearchInput), [siteSearchInput])
+  const normalizedPricingSearch = useMemo(() => normalizeSiteSearchValue(pricingSearchInput), [pricingSearchInput])
+
+  const filteredSitesResellerRows = useMemo(() => {
+    if (!data || data.scope !== 'reseller') return []
+    return data.sites.filter((site) => siteMatchesFilter(site, normalizedSiteSearch, siteStatusFilter))
+  }, [data, normalizedSiteSearch, siteStatusFilter])
+
+  const filteredSitesAdminResellers = useMemo(() => {
+    if (!data || data.scope !== 'admin') return []
+    const hasFilter = normalizedSiteSearch.length > 0 || siteStatusFilter !== 'all' || siteResellerFilter !== 'all'
+    return data.resellers
+      .filter((reseller) => siteResellerFilter === 'all' || reseller.reseller_id === siteResellerFilter)
+      .map((reseller) => ({
+        reseller_id: reseller.reseller_id,
+        reseller_db_id: reseller.reseller_db_id,
+        sites: reseller.sites.filter((site) => siteMatchesFilter(site, normalizedSiteSearch, siteStatusFilter)),
+      }))
+      .filter((reseller) => reseller.sites.length > 0 || !hasFilter)
+  }, [data, normalizedSiteSearch, siteStatusFilter, siteResellerFilter])
+
+  const filteredPricingResellerRows = useMemo(() => {
+    if (!data || data.scope !== 'reseller') return []
+    return data.sites.filter((site) => siteMatchesFilter(site, normalizedPricingSearch, pricingStatusFilter))
+  }, [data, normalizedPricingSearch, pricingStatusFilter])
+
+  const filteredPricingAdminResellers = useMemo(() => {
+    if (!data || data.scope !== 'admin') return []
+    const hasFilter = normalizedPricingSearch.length > 0 || pricingStatusFilter !== 'all' || pricingResellerFilter !== 'all'
+    return data.resellers
+      .filter((reseller) => pricingResellerFilter === 'all' || reseller.reseller_id === pricingResellerFilter)
+      .map((reseller) => ({
+        reseller_id: reseller.reseller_id,
+        reseller_db_id: reseller.reseller_db_id,
+        sites: reseller.sites.filter((site) => siteMatchesFilter(site, normalizedPricingSearch, pricingStatusFilter)),
+      }))
+      .filter((reseller) => reseller.sites.length > 0 || !hasFilter)
+  }, [data, normalizedPricingSearch, pricingStatusFilter, pricingResellerFilter])
+
+  const filteredPricingTotals = useMemo(() => {
+    if (!data) return { domainBase: 0, domainPlusRecording: 0, fullAiSuite: 0, usageOnly: 0, siteCount: 0 }
+    if (data.scope === 'reseller') {
+      const totalsForSites = summarizeSitePricing(filteredPricingResellerRows)
+      return { ...totalsForSites, siteCount: filteredPricingResellerRows.length }
+    }
+    const flattenedSites = filteredPricingAdminResellers.flatMap((reseller) => reseller.sites)
+    const totalsForSites = summarizeSitePricing(flattenedSites)
+    return { ...totalsForSites, siteCount: flattenedSites.length }
+  }, [data, filteredPricingResellerRows, filteredPricingAdminResellers])
+
+  const siteFilterCounts = useMemo(() => {
+    if (!data) return { shown: 0, total: 0 }
+    if (data.scope === 'reseller') {
+      return { shown: filteredSitesResellerRows.length, total: data.sites.length }
+    }
+    return {
+      shown: filteredSitesAdminResellers.reduce((count, reseller) => count + reseller.sites.length, 0),
+      total: data.resellers.reduce((count, reseller) => count + reseller.sites.length, 0),
+    }
+  }, [data, filteredSitesResellerRows, filteredSitesAdminResellers])
+
+  useEffect(() => {
+    setActiveTab(normalizeDashboardTab(searchParams.get('tab')))
+  }, [searchParams])
+
+  function handleTabChange(nextTab: DashboardTab) {
+    setActiveTab(nextTab)
+
+    const params = new URLSearchParams(searchParams.toString())
+    if (nextTab === 'usage') {
+      params.delete('tab')
+    } else {
+      params.set('tab', nextTab)
+    }
+
+    const query = params.toString()
+    router.replace(query ? `${pathname}?${query}` : pathname, { scroll: false })
+  }
 
   function handleApplyFilter() {
     setErrorMessage(null)
@@ -353,7 +869,7 @@ export function DashboardHomeSection() {
         throw new Error(payload?.error || 'Unable to export usage sheet.')
       }
 
-      const extension = format === 'pdf' ? 'pdf' : 'csv'
+      const extension = 'csv'
       const fallbackPeriod = queryInput.billingMonth || `${queryInput.startDate || 'start'}_to_${queryInput.endDate || 'end'}`
       const fallbackName = `usage-hours-${fallbackPeriod.replace(/[^a-zA-Z0-9._-]/g, '_')}.${extension}`
       const fileName = resolveDownloadName(response.headers.get('content-disposition'), fallbackName)
@@ -379,10 +895,155 @@ export function DashboardHomeSection() {
     }
   }
 
+  async function handleLoginAsCustomer(site: UsageSite) {
+    if (launchingSiteId !== null) return
+
+    setSiteLaunchError(null)
+
+    if (!site.enabled) {
+      setSiteLaunchError(`Site ${site.customer_name} is disabled.`)
+      return
+    }
+
+    if (!site.domain && !HAS_LOGIN_BASE_OVERRIDE) {
+      setSiteLaunchError(`Site ${site.customer_name} does not have a domain configured.`)
+      return
+    }
+
+    const launchedWindow = window.open('', '_blank')
+    if (!launchedWindow) {
+      setSiteLaunchError('Unable to open customer site. Please allow pop-ups and try again.')
+      return
+    }
+
+    try {
+      launchedWindow.document.title = 'Launching Customer Site'
+      launchedWindow.document.open()
+      launchedWindow.document.write(
+        buildLaunchWindowMarkup({
+          state: 'loading',
+          title: 'Launching Customer Site',
+          message: 'We are securely signing you in and redirecting to the customer portal.',
+          siteName: site.customer_name,
+        }),
+      )
+      launchedWindow.document.close()
+    } catch {
+      // Ignore errors writing pre-launch content.
+    }
+
+    setLaunchingSiteId(site.site_id)
+
+    try {
+      const response = await fetch(getApiUrl(`/api/reseller/sites/${site.site_id}/login-as`), {
+        method: 'POST',
+        credentials: 'include',
+      })
+      const payload = (await response.json().catch(() => null)) as LoginAsPayload | LoginAsError | null
+
+      if (!response.ok) {
+        const message = payload && 'error' in payload ? payload.error : 'Unable to generate login token.'
+        throw new Error(message)
+      }
+
+      if (!payload || !('token' in payload) || !payload.token) {
+        throw new Error('Invalid login response from API.')
+      }
+
+      const targetUrl = buildCustomerSiteLoginUrl(site.domain, payload)
+      if (!targetUrl) {
+        throw new Error(`Invalid site domain for ${site.customer_name}.`)
+      }
+
+      try {
+        const target = new URL(targetUrl)
+        if (isLocalHostName(target.hostname)) {
+          primeLocalCustomerAuthCookies(payload.token, payload.login_type || 'clsw', payload.expires_in ?? 3600)
+        }
+      } catch {
+        // Ignore URL parsing failures here; navigation handles final validation.
+      }
+
+      try {
+        launchedWindow.opener = null
+      } catch {
+        // Ignore inability to clear opener reference.
+      }
+      launchedWindow.location.href = targetUrl
+      launchedWindow.focus()
+    } catch (error) {
+      try {
+        launchedWindow.document.title = 'Unable to Launch Customer Site'
+        launchedWindow.document.open()
+        launchedWindow.document.write(
+          buildLaunchWindowMarkup({
+            state: 'error',
+            title: 'Unable to Launch Customer Site',
+            message: 'We could not open the customer portal for this site right now.',
+            siteName: site.customer_name,
+          }),
+        )
+        launchedWindow.document.close()
+      } catch {
+        launchedWindow.close()
+      }
+      if (error instanceof Error) {
+        setSiteLaunchError(error.message)
+      } else {
+        setSiteLaunchError('Unable to launch customer site.')
+      }
+    } finally {
+      setLaunchingSiteId(null)
+    }
+  }
+
   return (
     <section className="relative isolate py-12 sm:py-16">
       <Container>
-        <div className="w-full rounded-[var(--radius-card)] border border-[#d9ece6] bg-white/96 p-6 shadow-[0_24px_56px_rgb(18_52_88/10%)] sm:p-10">
+        <div className="mb-6 rounded-[var(--radius-card)] border border-[#d7e4ee] bg-white/96 p-5 shadow-[0_8px_24px_rgb(18_52_88/8%)] sm:p-6">
+          <p className="text-xs font-semibold tracking-[0.12em] text-[#0e7c86] uppercase">Reseller Dashboard</p>
+          <div className="mt-3 inline-flex rounded-full border border-[#d7e4ee] bg-[#f4f8fb] p-1">
+            <button
+              type="button"
+              onClick={() => handleTabChange('usage')}
+              className={`rounded-full px-4 py-2 text-sm font-semibold transition ${
+                activeTab === 'usage' ? 'bg-[#015596] text-white' : 'text-[#123458] hover:bg-[#e8f1f8]'
+              }`}
+            >
+              Usage
+            </button>
+            <button
+              type="button"
+              onClick={() => handleTabChange('pricing')}
+              className={`rounded-full px-4 py-2 text-sm font-semibold transition ${
+                activeTab === 'pricing' ? 'bg-[#015596] text-white' : 'text-[#123458] hover:bg-[#e8f1f8]'
+              }`}
+            >
+              Pricing Calculator
+            </button>
+            <button
+              type="button"
+              onClick={() => handleTabChange('sites')}
+              className={`rounded-full px-4 py-2 text-sm font-semibold transition ${
+                activeTab === 'sites' ? 'bg-[#015596] text-white' : 'text-[#123458] hover:bg-[#e8f1f8]'
+              }`}
+            >
+              Sites
+            </button>
+            <button
+              type="button"
+              onClick={() => handleTabChange('training')}
+              className={`rounded-full px-4 py-2 text-sm font-semibold transition ${
+                activeTab === 'training' ? 'bg-[#015596] text-white' : 'text-[#123458] hover:bg-[#e8f1f8]'
+              }`}
+            >
+              Training
+            </button>
+          </div>
+        </div>
+
+        {activeTab === 'usage' && (
+          <div className="w-full rounded-[var(--radius-card)] border border-[#d9ece6] bg-white/96 p-6 shadow-[0_24px_56px_rgb(18_52_88/10%)] sm:p-10">
         <div className="mx-auto flex max-w-5xl flex-col gap-6 sm:flex-row sm:items-start sm:justify-between">
           <div>
             <h1 className="text-4xl font-semibold tracking-tight text-balance text-[#015596] sm:text-5xl">Usage Dashboard</h1>
@@ -450,9 +1111,9 @@ export function DashboardHomeSection() {
             )}
             <Button
               type="button"
-              color="light"
+              color="dark/light"
               onClick={handleApplyFilter}
-              className="border-[#0e7c86] bg-[#0e7c86] text-white hover:border-[#0b6670] hover:bg-[#0b6670]"
+              className="border-[#0e7c86] bg-[#0e7c86] hover:border-[#0b6670] hover:bg-[#0b6670]"
             >
               Apply
             </Button>
@@ -463,14 +1124,6 @@ export function DashboardHomeSection() {
               disabled={loading || !data || exporting !== null}
             >
               {exporting === 'excel' ? 'Exporting Excel...' : 'Export Excel'}
-            </Button>
-            <Button
-              type="button"
-              color="light"
-              onClick={() => handleExport('pdf')}
-              disabled={loading || !data || exporting !== null}
-            >
-              {exporting === 'pdf' ? 'Exporting PDF...' : 'Export PDF'}
             </Button>
           </div>
         </div>
@@ -497,40 +1150,42 @@ export function DashboardHomeSection() {
         )}
 
         {!loading && totals && (
-          <div className="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            <div className="rounded-xl border border-[#d9ece6] bg-[#f7fcfa] px-4 py-3">
-              <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">
-                {data?.scope === 'admin' ? 'Grand Total Transcription (Period)' : 'Transcription (Period)'}
-              </p>
-              <p className="mt-1 text-2xl font-semibold text-[#0e7c86]">{formatHours(totals.transcription_hours)} hrs</p>
-              <p className="text-sm text-[#4f6781]">{formatCurrency(totals.estimated_transcription_cost)}</p>
-              <p className="text-xs text-[#4f6781]">{formatInteger(totals.transcription_seconds)} sec</p>
+          <MotionReveal className="mt-10" y={14} amount={0.15}>
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="rounded-xl border border-[#d9ece6] bg-[#f7fcfa] px-4 py-3">
+                <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">
+                  {data?.scope === 'admin' ? 'Grand Total Transcription (Period)' : 'Transcription (Period)'}
+                </p>
+                <p className="mt-1 text-2xl font-semibold text-[#0e7c86]">{formatHours(totals.transcription_hours)} hrs</p>
+                <p className="text-sm text-[#4f6781]">{formatCurrency(allPricingTotals.estimatedTranscriptionCost)}</p>
+                <p className="text-xs text-[#4f6781]">{formatInteger(totals.transcription_seconds)} sec</p>
+              </div>
+              <div className="rounded-xl border border-[#d7e4ee] bg-[#f4f8fb] px-4 py-3">
+                <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">
+                  {data?.scope === 'admin' ? 'Grand Total Period Recording' : 'Period Recording'}
+                </p>
+                <p className="mt-1 text-2xl font-semibold text-[#015596]">{formatHours(totals.period_recording.recording_hours)} hrs</p>
+                <p className="text-sm text-[#4f6781]">{formatCurrency(allPricingTotals.estimatedRecordingCost)}</p>
+                <p className="text-xs text-[#4f6781]">{formatInteger(totals.period_recording.recording_seconds)} sec</p>
+              </div>
+              <div className="rounded-xl border border-[#d7e4ee] bg-[#f4f8fb] px-4 py-3">
+                <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">
+                  {data?.scope === 'admin' ? 'Grand Total Current Storage' : 'Current Storage'}
+                </p>
+                <p className="mt-1 text-2xl font-semibold text-[#015596]">{formatHours(totals.current_storage.total_duration_hours)} hrs</p>
+                <p className="text-sm text-[#4f6781]">{formatCurrency(allPricingTotals.estimatedStorageCost)}</p>
+                <p className="text-xs text-[#4f6781]">{formatInteger(totals.current_storage.total_recordings)} recordings</p>
+              </div>
+              <div className="rounded-xl border border-[#d9ece6] bg-[#f7fcfa] px-4 py-3">
+                <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">
+                  {data?.scope === 'admin' ? 'Grand Total Estimated Billing' : 'Estimated Billing'}
+                </p>
+                <p className="mt-1 text-2xl font-semibold text-[#0e7c86]">{formatCurrency(allPricingTotals.usageOnly)}</p>
+                <p className="text-xs text-[#4f6781]">Usage-only: transcription + recording + storage</p>
+                <p className="mt-1 text-xs font-semibold text-[#123458]">Full AI bundle est: {formatCurrency(allBundleTotals.fullAiSuite)}</p>
+              </div>
             </div>
-            <div className="rounded-xl border border-[#d7e4ee] bg-[#f4f8fb] px-4 py-3">
-              <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">
-                {data?.scope === 'admin' ? 'Grand Total Period Recording' : 'Period Recording'}
-              </p>
-              <p className="mt-1 text-2xl font-semibold text-[#015596]">{formatHours(totals.period_recording.recording_hours)} hrs</p>
-              <p className="text-sm text-[#4f6781]">{formatCurrency(totals.period_recording.estimated_recording_cost)}</p>
-              <p className="text-xs text-[#4f6781]">{formatInteger(totals.period_recording.recording_seconds)} sec</p>
-            </div>
-            <div className="rounded-xl border border-[#d7e4ee] bg-[#f4f8fb] px-4 py-3">
-              <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">
-                {data?.scope === 'admin' ? 'Grand Total Current Storage' : 'Current Storage'}
-              </p>
-              <p className="mt-1 text-2xl font-semibold text-[#015596]">{formatHours(totals.current_storage.total_duration_hours)} hrs</p>
-              <p className="text-sm text-[#4f6781]">{formatCurrency(totals.current_storage.estimated_storage_cost)}</p>
-              <p className="text-xs text-[#4f6781]">{formatInteger(totals.current_storage.total_recordings)} recordings</p>
-            </div>
-            <div className="rounded-xl border border-[#d9ece6] bg-[#f7fcfa] px-4 py-3">
-              <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">
-                {data?.scope === 'admin' ? 'Grand Total Estimated Billing' : 'Estimated Billing'}
-              </p>
-              <p className="mt-1 text-2xl font-semibold text-[#0e7c86]">{formatCurrency(getAggregateEstimatedBilling(totals))}</p>
-              <p className="text-xs text-[#4f6781]">Usage-only: transcription + recording + storage</p>
-              <p className="mt-1 text-xs font-semibold text-[#123458]">Full AI bundle est: {formatCurrency(allBundleTotals.fullAiSuite)}</p>
-            </div>
-          </div>
+          </MotionReveal>
         )}
 
         {!loading && data?.scope === 'reseller' && (
@@ -538,13 +1193,48 @@ export function DashboardHomeSection() {
             <div className="rounded-xl border border-[#d7e4ee] bg-white px-4 py-3">
               <p className="text-sm/6 font-semibold text-[#123458]">Reseller ID: {data.reseller_id}</p>
               <p className="text-sm text-[#4f6781]">{data.sites.length} sites</p>
-              <p className="text-sm font-semibold text-[#0e7c86]">Estimated Billing: {formatCurrency(getAggregateEstimatedBilling(data.total))}</p>
+              <p className="text-sm font-semibold text-[#0e7c86]">Estimated Billing: {formatCurrency(resellerBundleTotals?.usageOnly ?? 0)}</p>
               {resellerBundleTotals && (
                 <p className="text-xs text-[#4f6781]">
                   Bundle estimates - Base: {formatCurrency(resellerBundleTotals.domainBase)} · Base+Recording:{' '}
                   {formatCurrency(resellerBundleTotals.domainPlusRecording)} · Full AI: {formatCurrency(resellerBundleTotals.fullAiSuite)}
                 </p>
               )}
+            </div>
+
+            <div className="rounded-xl border border-[#d7e4ee] bg-white p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-base font-semibold text-[#0b1b2b]">Customer Site Access</h2>
+                <p className="text-xs text-[#4f6781]">One-click login with a short-lived token</p>
+              </div>
+              {siteLaunchError && (
+                <div className="mt-3 rounded-lg border border-[#ff9f01]/35 bg-[#fff7eb] px-3 py-2 text-sm text-[#123458]">{siteLaunchError}</div>
+              )}
+              <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                {data.sites.map((site, index) => {
+                  const canLaunch = Boolean(site.enabled && (HAS_LOGIN_BASE_OVERRIDE || site.domain))
+                  const isLaunching = launchingSiteId === site.site_id
+                  return (
+                    <MotionReveal key={`site-access-${site.site_id}`} delay={(index % 6) * 0.04} y={12} amount={0.2}>
+                      <article className="rounded-lg border border-[#e5eef5] bg-[#fbfdff] p-3">
+                        <p className="text-sm font-semibold text-[#0b1b2b]">{site.customer_name}</p>
+                        <p className="mt-1 text-xs text-[#4f6781]">Domain: {site.domain || 'Not configured'}</p>
+                        <p className="mt-1 text-xs text-[#4f6781]">Status: {site.enabled ? 'Enabled' : 'Disabled'}</p>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void handleLoginAsCustomer(site)
+                          }}
+                          disabled={!canLaunch || isLaunching || launchingSiteId !== null}
+                          className="mt-3 inline-flex w-full items-center justify-center rounded-lg border border-[#0e7c86] bg-[#0e7c86] px-3 py-2 text-xs font-semibold text-white transition hover:border-[#0b6670] hover:bg-[#0b6670] disabled:cursor-not-allowed disabled:border-[#c5d3df] disabled:bg-[#e8eef3] disabled:text-[#7b8fa3]"
+                        >
+                          {isLaunching ? 'Launching...' : 'Login as Customer'}
+                        </button>
+                      </article>
+                    </MotionReveal>
+                  )
+                })}
+              </div>
             </div>
 
             <div className="overflow-x-auto rounded-xl border border-[#d7e4ee]">
@@ -567,7 +1257,7 @@ export function DashboardHomeSection() {
                 </thead>
                 <tbody className="divide-y divide-[#eef4f8] bg-white">
                   {data.sites.map((site) => {
-                    const bundlePricing = getSiteBundlePricing(site)
+                    const bundlePricing = getSiteBundleTotals(site)
                     return (
                       <tr key={site.site_id}>
                         <td className="px-4 py-3 text-sm text-[#4f6781]">{site.site_id}</td>
@@ -606,7 +1296,7 @@ export function DashboardHomeSection() {
               </div>
             )}
             {data.resellers.map((reseller) => {
-              const resellerBundleTotals = getBundleTotalsForSites(reseller.sites)
+              const resellerBundleTotals = summarizeSitePricing(reseller.sites)
               return (
                 <div key={reseller.reseller_db_id} className="rounded-xl border border-[#d7e4ee] bg-white p-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -618,17 +1308,17 @@ export function DashboardHomeSection() {
                     <div className="rounded-lg border border-[#e5eef5] bg-[#fbfdff] px-3 py-2">
                       <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">Subtotal Transcription</p>
                       <p className="text-sm font-semibold text-[#015596]">{formatHours(reseller.subtotal.transcription_hours)} hrs</p>
-                      <p className="text-xs text-[#4f6781]">{formatCurrency(reseller.subtotal.estimated_transcription_cost)}</p>
+                      <p className="text-xs text-[#4f6781]">{formatCurrency(resellerBundleTotals.estimatedTranscriptionCost)}</p>
                     </div>
                     <div className="rounded-lg border border-[#e5eef5] bg-[#fbfdff] px-3 py-2">
                       <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">Subtotal Recording</p>
                       <p className="text-sm font-semibold text-[#015596]">{formatHours(reseller.subtotal.period_recording.recording_hours)} hrs</p>
-                      <p className="text-xs text-[#4f6781]">{formatCurrency(reseller.subtotal.period_recording.estimated_recording_cost)}</p>
+                      <p className="text-xs text-[#4f6781]">{formatCurrency(resellerBundleTotals.estimatedRecordingCost)}</p>
                     </div>
                     <div className="rounded-lg border border-[#e5eef5] bg-[#fbfdff] px-3 py-2">
                       <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">Subtotal Storage</p>
                       <p className="text-sm font-semibold text-[#015596]">{formatHours(reseller.subtotal.current_storage.total_duration_hours)} hrs</p>
-                      <p className="text-xs text-[#4f6781]">{formatCurrency(reseller.subtotal.current_storage.estimated_storage_cost)}</p>
+                      <p className="text-xs text-[#4f6781]">{formatCurrency(resellerBundleTotals.estimatedStorageCost)}</p>
                     </div>
                     <div className="rounded-lg border border-[#e5eef5] bg-[#fbfdff] px-3 py-2">
                       <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">Bundle Base</p>
@@ -641,9 +1331,7 @@ export function DashboardHomeSection() {
                     <div className="rounded-lg border border-[#d9ece6] bg-[#f7fcfa] px-3 py-2">
                       <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">Bundle Full AI</p>
                       <p className="text-sm font-semibold text-[#0e7c86]">{formatCurrency(resellerBundleTotals.fullAiSuite)}</p>
-                      <p className="text-xs text-[#4f6781]">
-                        Usage-only subtotal: {formatCurrency(getAggregateEstimatedBilling(reseller.subtotal))}
-                      </p>
+                      <p className="text-xs text-[#4f6781]">Usage-only subtotal: {formatCurrency(resellerBundleTotals.usageOnly)}</p>
                     </div>
                   </div>
 
@@ -667,7 +1355,7 @@ export function DashboardHomeSection() {
                       </thead>
                       <tbody className="divide-y divide-[#eef4f8]">
                         {reseller.sites.map((site) => {
-                          const bundlePricing = getSiteBundlePricing(site)
+                          const bundlePricing = getSiteBundleTotals(site)
                           return (
                             <tr key={`${reseller.reseller_db_id}-${site.site_id}`}>
                               <td className="px-3 py-2 text-sm text-[#4f6781]">{site.site_id}</td>
@@ -708,7 +1396,7 @@ export function DashboardHomeSection() {
                             {formatHours(reseller.subtotal.current_storage.total_duration_hours)}
                           </td>
                           <td className="px-3 py-2 text-right text-sm font-semibold text-[#0e7c86]">
-                            {formatCurrency(getAggregateEstimatedBilling(reseller.subtotal))}
+                            {formatCurrency(resellerBundleTotals.usageOnly)}
                           </td>
                         </tr>
                       </tfoot>
@@ -725,7 +1413,585 @@ export function DashboardHomeSection() {
             No usage data available.
           </div>
         )}
-        </div>
+          </div>
+        )}
+
+        {activeTab === 'sites' && (
+          <div className="w-full rounded-[var(--radius-card)] border border-[#d9ece6] bg-white/96 p-6 shadow-[0_24px_56px_rgb(18_52_88/10%)] sm:p-10">
+            <div className="mx-auto flex max-w-5xl flex-col gap-4">
+              <h1 className="text-4xl font-semibold tracking-tight text-balance text-[#015596] sm:text-5xl">Customer Sites</h1>
+              <p className="text-lg/8 text-[#4f6781]">
+                View all customer sites linked to your reseller account and launch one-click customer access.
+              </p>
+              {data && (
+                <div className="rounded-xl border border-[#d7e4ee] bg-[#f4f8fb] px-4 py-3 text-sm text-[#123458]">
+                  Period context: {data.period.start_date} to {data.period.end_date}
+                  {data.period.billing_month ? ` (${data.period.billing_month})` : ''}
+                </div>
+              )}
+            </div>
+
+            {!loading && data && (
+              <div className="mt-6 grid gap-3 rounded-xl border border-[#d7e4ee] bg-[#f8fbfe] p-4 sm:grid-cols-2 lg:grid-cols-4">
+                <label className="text-sm/6 font-semibold text-[#123458]">
+                  Search site
+                  <input
+                    type="text"
+                    value={siteSearchInput}
+                    onChange={(event) => setSiteSearchInput(event.target.value)}
+                    placeholder="Site ID, customer, display, domain"
+                    className="mt-1 block w-full rounded-lg border border-[#d7e4ee] bg-white px-3 py-2 text-sm text-[#0b1b2b]"
+                  />
+                </label>
+                <label className="text-sm/6 font-semibold text-[#123458]">
+                  Status
+                  <select
+                    value={siteStatusFilter}
+                    onChange={(event) => setSiteStatusFilter(event.target.value as SiteStatusFilter)}
+                    className="mt-1 block w-full rounded-lg border border-[#d7e4ee] bg-white px-3 py-2 text-sm text-[#0b1b2b]"
+                  >
+                    <option value="all">All statuses</option>
+                    <option value="enabled">Enabled only</option>
+                    <option value="disabled">Disabled only</option>
+                  </select>
+                </label>
+                {data.scope === 'admin' && (
+                  <label className="text-sm/6 font-semibold text-[#123458]">
+                    Reseller
+                    <select
+                      value={siteResellerFilter}
+                      onChange={(event) => setSiteResellerFilter(event.target.value)}
+                      className="mt-1 block w-full rounded-lg border border-[#d7e4ee] bg-white px-3 py-2 text-sm text-[#0b1b2b]"
+                    >
+                      <option value="all">All resellers</option>
+                      {adminResellerIds.map((resellerId) => (
+                        <option key={`sites-filter-${resellerId}`} value={resellerId}>
+                          {resellerId}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                <div className="rounded-lg border border-[#d7e4ee] bg-white px-3 py-2 text-sm text-[#123458] sm:col-span-2 lg:col-span-1">
+                  Showing <span className="font-semibold">{siteFilterCounts.shown}</span> of{' '}
+                  <span className="font-semibold">{siteFilterCounts.total}</span> sites
+                </div>
+              </div>
+            )}
+
+            {errorMessage && (
+              <div className="mt-8 max-w-xl rounded-xl border border-[#ff9f01]/35 bg-[#fff7eb] px-4 py-3 text-sm/6 text-[#123458]">
+                {errorMessage}
+              </div>
+            )}
+
+            {siteLaunchError && (
+              <div className="mt-4 max-w-xl rounded-xl border border-[#ff9f01]/35 bg-[#fff7eb] px-4 py-3 text-sm/6 text-[#123458]">
+                {siteLaunchError}
+              </div>
+            )}
+
+            {loading && (
+              <div className="mt-10 rounded-xl border border-[#d7e4ee] bg-white px-4 py-6 text-sm/6 text-[#4f6781]">Loading sites...</div>
+            )}
+
+            {!loading && data?.scope === 'reseller' && (
+              <div className="mt-10 space-y-6">
+                <div className="rounded-xl border border-[#d7e4ee] bg-white px-4 py-3">
+                  <p className="text-sm/6 font-semibold text-[#123458]">Reseller ID: {data.reseller_id}</p>
+                  <p className="text-sm text-[#4f6781]">{filteredSitesResellerRows.length} linked customer sites</p>
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                  {filteredSitesResellerRows.map((site, index) => {
+                    const canLaunch = Boolean(site.enabled && (HAS_LOGIN_BASE_OVERRIDE || site.domain))
+                    const isLaunching = launchingSiteId === site.site_id
+                    return (
+                      <MotionReveal key={`sites-card-${site.site_id}`} delay={(index % 6) * 0.04} y={12} amount={0.2}>
+                        <article className="rounded-lg border border-[#e5eef5] bg-[#fbfdff] p-3">
+                          <p className="text-sm font-semibold text-[#0b1b2b]">{site.customer_name}</p>
+                          <p className="mt-1 text-xs text-[#4f6781]">Site ID: {site.site_id}</p>
+                          <p className="mt-1 text-xs text-[#4f6781]">Domain: {site.domain || 'Not configured'}</p>
+                          <p className="mt-1 text-xs text-[#4f6781]">Status: {site.enabled ? 'Enabled' : 'Disabled'}</p>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void handleLoginAsCustomer(site)
+                            }}
+                            disabled={!canLaunch || isLaunching || launchingSiteId !== null}
+                            className="mt-3 inline-flex w-full items-center justify-center rounded-lg border border-[#0e7c86] bg-[#0e7c86] px-3 py-2 text-xs font-semibold text-white transition hover:border-[#0b6670] hover:bg-[#0b6670] disabled:cursor-not-allowed disabled:border-[#c5d3df] disabled:bg-[#e8eef3] disabled:text-[#7b8fa3]"
+                          >
+                            {isLaunching ? 'Launching...' : 'Login as Customer'}
+                          </button>
+                        </article>
+                      </MotionReveal>
+                    )
+                  })}
+                </div>
+
+                <div className="overflow-x-auto rounded-xl border border-[#d7e4ee]">
+                  <table className="min-w-full divide-y divide-[#d7e4ee]">
+                    <thead className="bg-[#f4f8fb]">
+                      <tr>
+                        <th className="px-4 py-3 text-left text-xs font-semibold tracking-wide text-[#123458] uppercase">Site ID</th>
+                        <th className="px-4 py-3 text-left text-xs font-semibold tracking-wide text-[#123458] uppercase">Site</th>
+                        <th className="px-4 py-3 text-left text-xs font-semibold tracking-wide text-[#123458] uppercase">Domain</th>
+                        <th className="px-4 py-3 text-left text-xs font-semibold tracking-wide text-[#123458] uppercase">Enabled</th>
+                        <th className="px-4 py-3 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Users</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#eef4f8] bg-white">
+                      {filteredSitesResellerRows.map((site) => {
+                        return (
+                          <tr key={`sites-row-${site.site_id}`}>
+                            <td className="px-4 py-3 text-sm text-[#4f6781]">{site.site_id}</td>
+                            <td className="px-4 py-3 text-sm text-[#0b1b2b]">{site.customer_name}</td>
+                            <td className="px-4 py-3 text-sm text-[#0b1b2b]">{site.domain || 'Not configured'}</td>
+                            <td className="px-4 py-3 text-sm text-[#4f6781]">{site.enabled ? 'Yes' : 'No'}</td>
+                            <td className="px-4 py-3 text-right text-sm text-[#4f6781]">{formatInteger(site.billing_user_count ?? 0)}</td>
+                          </tr>
+                        )
+                      })}
+                      {filteredSitesResellerRows.length === 0 && (
+                        <tr>
+                          <td colSpan={5} className="px-4 py-8 text-center text-sm text-[#4f6781]">
+                            No sites match the current filters.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {!loading && data?.scope === 'admin' && (
+              <div className="mt-10 space-y-6">
+                {filteredSitesAdminResellers.map((reseller) => (
+                  <div key={`sites-admin-${reseller.reseller_db_id}`} className="rounded-xl border border-[#d7e4ee] bg-white p-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-base font-semibold text-[#0b1b2b]">Reseller {reseller.reseller_id}</p>
+                      <p className="text-sm text-[#4f6781]">{reseller.sites.length} sites</p>
+                    </div>
+
+                    <div className="mt-4 overflow-x-auto rounded-lg border border-[#e5eef5] bg-white">
+                      <table className="min-w-full divide-y divide-[#e5eef5]">
+                        <thead className="bg-[#f4f8fb]">
+                          <tr>
+                            <th className="px-3 py-2 text-left text-xs font-semibold tracking-wide text-[#123458] uppercase">Site ID</th>
+                            <th className="px-3 py-2 text-left text-xs font-semibold tracking-wide text-[#123458] uppercase">Site</th>
+                            <th className="px-3 py-2 text-left text-xs font-semibold tracking-wide text-[#123458] uppercase">Domain</th>
+                            <th className="px-3 py-2 text-left text-xs font-semibold tracking-wide text-[#123458] uppercase">Enabled</th>
+                            <th className="px-3 py-2 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Users</th>
+                            <th className="px-3 py-2 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Access</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#eef4f8]">
+                          {reseller.sites.map((site) => {
+                            const canLaunch = Boolean(site.enabled && (HAS_LOGIN_BASE_OVERRIDE || site.domain))
+                            const isLaunching = launchingSiteId === site.site_id
+                            return (
+                              <tr key={`sites-admin-row-${reseller.reseller_db_id}-${site.site_id}`}>
+                                <td className="px-3 py-2 text-sm text-[#4f6781]">{site.site_id}</td>
+                                <td className="px-3 py-2 text-sm text-[#0b1b2b]">{site.customer_name}</td>
+                                <td className="px-3 py-2 text-sm text-[#0b1b2b]">{site.domain || 'Not configured'}</td>
+                                <td className="px-3 py-2 text-sm text-[#4f6781]">{site.enabled ? 'Yes' : 'No'}</td>
+                                <td className="px-3 py-2 text-right text-sm text-[#4f6781]">{formatInteger(site.billing_user_count ?? 0)}</td>
+                                <td className="px-3 py-2 text-right">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      void handleLoginAsCustomer(site)
+                                    }}
+                                    disabled={!canLaunch || isLaunching || launchingSiteId !== null}
+                                    className="inline-flex items-center justify-center rounded-lg border border-[#0e7c86] bg-[#0e7c86] px-3 py-1.5 text-xs font-semibold text-white transition hover:border-[#0b6670] hover:bg-[#0b6670] disabled:cursor-not-allowed disabled:border-[#c5d3df] disabled:bg-[#e8eef3] disabled:text-[#7b8fa3]"
+                                  >
+                                    {isLaunching ? 'Launching...' : 'Login'}
+                                  </button>
+                                </td>
+                              </tr>
+                            )
+                          })}
+                          {reseller.sites.length === 0 && (
+                            <tr>
+                              <td colSpan={6} className="px-3 py-4 text-center text-sm text-[#4f6781]">
+                                No sites for this reseller.
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                ))}
+                {filteredSitesAdminResellers.length === 0 && (
+                  <div className="rounded-xl border border-[#d7e4ee] bg-white px-4 py-6 text-sm/6 text-[#4f6781]">
+                    No sites match the current filters.
+                  </div>
+                )}
+              </div>
+            )}
+
+            {!loading && !data && !errorMessage && (
+              <div className="mt-10 rounded-xl border border-[#d7e4ee] bg-white px-4 py-6 text-sm/6 text-[#4f6781]">
+                No site data available.
+              </div>
+            )}
+          </div>
+        )}
+
+        {activeTab === 'pricing' && (
+          <div className="w-full rounded-[var(--radius-card)] border border-[#d9ece6] bg-white/96 p-6 shadow-[0_24px_56px_rgb(18_52_88/10%)] sm:p-10">
+            <div className="mx-auto flex max-w-5xl flex-col gap-4">
+              <h1 className="text-4xl font-semibold tracking-tight text-balance text-[#015596] sm:text-5xl">Pricing Calculator</h1>
+              <p className="text-lg/8 text-[#4f6781]">
+                Live pricing view powered by `/api/accounting/hours`. Pricing is calculated in this portal from usage hours and the shared tier matrix.
+              </p>
+              {data && (
+                <div className="rounded-xl border border-[#d7e4ee] bg-[#f4f8fb] px-4 py-3 text-sm text-[#123458]">
+                  Period: {data.period.start_date} to {data.period.end_date}
+                  {data.period.billing_month ? ` (${data.period.billing_month})` : ''}
+                </div>
+              )}
+            </div>
+
+            {!loading && data && (
+              <div className="mt-6 grid gap-3 rounded-xl border border-[#d7e4ee] bg-[#f8fbfe] p-4 sm:grid-cols-2 lg:grid-cols-4">
+                <label className="text-sm/6 font-semibold text-[#123458]">
+                  Search site
+                  <input
+                    type="text"
+                    value={pricingSearchInput}
+                    onChange={(event) => setPricingSearchInput(event.target.value)}
+                    placeholder="Site ID, customer, display, domain"
+                    className="mt-1 block w-full rounded-lg border border-[#d7e4ee] bg-white px-3 py-2 text-sm text-[#0b1b2b]"
+                  />
+                </label>
+                <label className="text-sm/6 font-semibold text-[#123458]">
+                  Status
+                  <select
+                    value={pricingStatusFilter}
+                    onChange={(event) => setPricingStatusFilter(event.target.value as SiteStatusFilter)}
+                    className="mt-1 block w-full rounded-lg border border-[#d7e4ee] bg-white px-3 py-2 text-sm text-[#0b1b2b]"
+                  >
+                    <option value="all">All statuses</option>
+                    <option value="enabled">Enabled only</option>
+                    <option value="disabled">Disabled only</option>
+                  </select>
+                </label>
+                {data.scope === 'admin' && (
+                  <label className="text-sm/6 font-semibold text-[#123458]">
+                    Reseller
+                    <select
+                      value={pricingResellerFilter}
+                      onChange={(event) => setPricingResellerFilter(event.target.value)}
+                      className="mt-1 block w-full rounded-lg border border-[#d7e4ee] bg-white px-3 py-2 text-sm text-[#0b1b2b]"
+                    >
+                      <option value="all">All resellers</option>
+                      {adminResellerIds.map((resellerId) => (
+                        <option key={`pricing-filter-${resellerId}`} value={resellerId}>
+                          {resellerId}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                <div className="rounded-lg border border-[#d7e4ee] bg-white px-3 py-2 text-sm text-[#123458] sm:col-span-2 lg:col-span-1">
+                  Filtered sites <span className="font-semibold">{filteredPricingTotals.siteCount}</span>
+                </div>
+              </div>
+            )}
+
+            {errorMessage && (
+              <div className="mt-8 max-w-xl rounded-xl border border-[#ff9f01]/35 bg-[#fff7eb] px-4 py-3 text-sm/6 text-[#123458]">
+                {errorMessage}
+              </div>
+            )}
+
+            {loading && (
+              <div className="mt-10 rounded-xl border border-[#d7e4ee] bg-white px-4 py-6 text-sm/6 text-[#4f6781]">Loading pricing...</div>
+            )}
+
+            {!loading && totals && (
+              <MotionReveal className="mt-10 rounded-xl border border-[#d7e4ee] bg-[#f8fbfe] px-4 py-3" y={10} amount={0.15}>
+                <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">
+                  Filtered Combined ({filteredPricingTotals.siteCount} sites)
+                </p>
+                <p className="mt-2 text-sm text-[#4f6781]">
+                  Base: <span className="font-semibold text-[#123458]">{formatCurrency(filteredPricingTotals.domainBase)}</span> · Base+Rec:{' '}
+                  <span className="font-semibold text-[#123458]">{formatCurrency(filteredPricingTotals.domainPlusRecording)}</span> · Full AI:{' '}
+                  <span className="font-semibold text-[#0e7c86]">{formatCurrency(filteredPricingTotals.fullAiSuite)}</span> · Usage-Only:{' '}
+                  <span className="font-semibold text-[#0e7c86]">{formatCurrency(filteredPricingTotals.usageOnly)}</span>
+                </p>
+              </MotionReveal>
+            )}
+
+            {!loading && totals && (
+              <div className="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                <div className="rounded-xl border border-[#d7e4ee] bg-[#f4f8fb] px-4 py-3">
+                  <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">
+                    {data?.scope === 'admin' ? 'Grand Total Bundle Base' : 'Bundle Base'}
+                  </p>
+                  <p className="mt-1 text-2xl font-semibold text-[#015596]">{formatCurrency(allBundleTotals.domainBase)}</p>
+                  <p className="text-xs text-[#4f6781]">Calculated from user tiers</p>
+                </div>
+                <div className="rounded-xl border border-[#d7e4ee] bg-[#f4f8fb] px-4 py-3">
+                  <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">
+                    {data?.scope === 'admin' ? 'Grand Total Base+Rec' : 'Base+Rec'}
+                  </p>
+                  <p className="mt-1 text-2xl font-semibold text-[#015596]">{formatCurrency(allBundleTotals.domainPlusRecording)}</p>
+                  <p className="text-xs text-[#4f6781]">Calculated from tiers + storage</p>
+                </div>
+                <div className="rounded-xl border border-[#d9ece6] bg-[#f7fcfa] px-4 py-3">
+                  <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">
+                    {data?.scope === 'admin' ? 'Grand Total Full AI' : 'Full AI'}
+                  </p>
+                  <p className="mt-1 text-2xl font-semibold text-[#0e7c86]">{formatCurrency(allBundleTotals.fullAiSuite)}</p>
+                  <p className="text-xs text-[#4f6781]">Calculated from tiers + usage</p>
+                </div>
+                <div className="rounded-xl border border-[#d9ece6] bg-[#f7fcfa] px-4 py-3">
+                  <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">
+                    {data?.scope === 'admin' ? 'Grand Total Usage-Only' : 'Usage-Only'}
+                  </p>
+                  <p className="mt-1 text-2xl font-semibold text-[#0e7c86]">{formatCurrency(allPricingTotals.usageOnly)}</p>
+                  <p className="text-xs text-[#4f6781]">Calculated from transcription + recording + storage</p>
+                </div>
+              </div>
+            )}
+
+            {!loading && data?.scope === 'reseller' && (
+              <div className="mt-10 space-y-6">
+                <div className="rounded-xl border border-[#d7e4ee] bg-white px-4 py-3">
+                  <p className="text-sm/6 font-semibold text-[#123458]">Reseller ID: {data.reseller_id}</p>
+                  <p className="text-sm text-[#4f6781]">{filteredPricingResellerRows.length} sites</p>
+                  {resellerBundleTotals && (
+                    <p className="text-xs text-[#4f6781]">
+                      Bundle totals - Base: {formatCurrency(resellerBundleTotals.domainBase)} · Base+Rec:{' '}
+                      {formatCurrency(resellerBundleTotals.domainPlusRecording)} · Full AI: {formatCurrency(resellerBundleTotals.fullAiSuite)}
+                    </p>
+                  )}
+                </div>
+
+                <div className="overflow-x-auto rounded-xl border border-[#d7e4ee]">
+                  <table className="min-w-full divide-y divide-[#d7e4ee]">
+                    <thead className="bg-[#f4f8fb]">
+                      <tr>
+                        <th className="px-4 py-3 text-left text-xs font-semibold tracking-wide text-[#123458] uppercase">Site ID</th>
+                        <th className="px-4 py-3 text-left text-xs font-semibold tracking-wide text-[#123458] uppercase">Site</th>
+                        <th className="px-4 py-3 text-left text-xs font-semibold tracking-wide text-[#123458] uppercase">Domain</th>
+                        <th className="px-4 py-3 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Users</th>
+                        <th className="px-4 py-3 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Base $</th>
+                        <th className="px-4 py-3 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Base+Rec $</th>
+                        <th className="px-4 py-3 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Full AI $</th>
+                        <th className="px-4 py-3 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Usage-Only $</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#eef4f8] bg-white">
+                      {filteredPricingResellerRows.map((site) => {
+                        const bundlePricing = getSiteBundleTotals(site)
+                        return (
+                          <tr key={`pricing-${site.site_id}`}>
+                            <td className="px-4 py-3 text-sm text-[#4f6781]">{site.site_id}</td>
+                            <td className="px-4 py-3 text-sm text-[#0b1b2b]">{site.customer_name}</td>
+                            <td className="px-4 py-3 text-sm text-[#0b1b2b]">{site.domain || 'Not configured'}</td>
+                            <td className="px-4 py-3 text-right text-sm text-[#4f6781]">{formatInteger(site.billing_user_count ?? 0)}</td>
+                            <td className="px-4 py-3 text-right text-sm text-[#123458]">{formatCurrency(bundlePricing.domainBase)}</td>
+                            <td className="px-4 py-3 text-right text-sm text-[#123458]">{formatCurrency(bundlePricing.domainPlusRecording)}</td>
+                            <td className="px-4 py-3 text-right text-sm font-semibold text-[#0e7c86]">{formatCurrency(bundlePricing.fullAiSuite)}</td>
+                            <td className="px-4 py-3 text-right text-sm font-semibold text-[#0e7c86]">{formatCurrency(getSiteEstimatedBilling(site))}</td>
+                          </tr>
+                        )
+                      })}
+                      {filteredPricingResellerRows.length === 0 && (
+                        <tr>
+                          <td colSpan={8} className="px-4 py-8 text-center text-sm text-[#4f6781]">
+                            No sites match the current filters.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {!loading && data?.scope === 'admin' && (
+              <div className="mt-10 space-y-6">
+                {filteredPricingAdminResellers.length === 0 && (
+                  <div className="rounded-xl border border-[#d7e4ee] bg-white px-4 py-6 text-sm/6 text-[#4f6781]">
+                    No sites match the current pricing filters.
+                  </div>
+                )}
+                {filteredPricingAdminResellers.map((reseller) => {
+                  const resellerBundleTotals = summarizeSitePricing(reseller.sites)
+                  return (
+                    <div key={`pricing-admin-${reseller.reseller_db_id}`} className="rounded-xl border border-[#d7e4ee] bg-white p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-base font-semibold text-[#0b1b2b]">Reseller {reseller.reseller_id}</p>
+                        <p className="text-sm text-[#4f6781]">{reseller.sites.length} sites</p>
+                      </div>
+
+                      <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                        <div className="rounded-lg border border-[#e5eef5] bg-[#fbfdff] px-3 py-2">
+                          <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">Base</p>
+                          <p className="text-sm font-semibold text-[#015596]">{formatCurrency(resellerBundleTotals.domainBase)}</p>
+                        </div>
+                        <div className="rounded-lg border border-[#e5eef5] bg-[#fbfdff] px-3 py-2">
+                          <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">Base+Rec</p>
+                          <p className="text-sm font-semibold text-[#015596]">{formatCurrency(resellerBundleTotals.domainPlusRecording)}</p>
+                        </div>
+                        <div className="rounded-lg border border-[#d9ece6] bg-[#f7fcfa] px-3 py-2">
+                          <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">Full AI</p>
+                          <p className="text-sm font-semibold text-[#0e7c86]">{formatCurrency(resellerBundleTotals.fullAiSuite)}</p>
+                        </div>
+                        <div className="rounded-lg border border-[#d9ece6] bg-[#f7fcfa] px-3 py-2">
+                          <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">Usage-Only</p>
+                          <p className="text-sm font-semibold text-[#0e7c86]">{formatCurrency(resellerBundleTotals.usageOnly)}</p>
+                        </div>
+                      </div>
+
+                      <div className="mt-4 overflow-x-auto rounded-lg border border-[#e5eef5] bg-white">
+                        <table className="min-w-full divide-y divide-[#e5eef5]">
+                          <thead className="bg-[#f4f8fb]">
+                            <tr>
+                              <th className="px-3 py-2 text-left text-xs font-semibold tracking-wide text-[#123458] uppercase">Site ID</th>
+                              <th className="px-3 py-2 text-left text-xs font-semibold tracking-wide text-[#123458] uppercase">Site</th>
+                              <th className="px-3 py-2 text-left text-xs font-semibold tracking-wide text-[#123458] uppercase">Domain</th>
+                              <th className="px-3 py-2 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Users</th>
+                              <th className="px-3 py-2 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Base $</th>
+                              <th className="px-3 py-2 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Base+Rec $</th>
+                              <th className="px-3 py-2 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Full AI $</th>
+                              <th className="px-3 py-2 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Usage-Only $</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[#eef4f8]">
+                            {reseller.sites.map((site) => {
+                              const bundlePricing = getSiteBundleTotals(site)
+                              return (
+                                <tr key={`pricing-admin-${reseller.reseller_db_id}-${site.site_id}`}>
+                                  <td className="px-3 py-2 text-sm text-[#4f6781]">{site.site_id}</td>
+                                  <td className="px-3 py-2 text-sm text-[#0b1b2b]">{site.customer_name}</td>
+                                  <td className="px-3 py-2 text-sm text-[#0b1b2b]">{site.domain || 'Not configured'}</td>
+                                  <td className="px-3 py-2 text-right text-sm text-[#4f6781]">{formatInteger(site.billing_user_count ?? 0)}</td>
+                                  <td className="px-3 py-2 text-right text-sm text-[#123458]">{formatCurrency(bundlePricing.domainBase)}</td>
+                                  <td className="px-3 py-2 text-right text-sm text-[#123458]">{formatCurrency(bundlePricing.domainPlusRecording)}</td>
+                                  <td className="px-3 py-2 text-right text-sm font-semibold text-[#0e7c86]">{formatCurrency(bundlePricing.fullAiSuite)}</td>
+                                  <td className="px-3 py-2 text-right text-sm font-semibold text-[#0e7c86]">{formatCurrency(getSiteEstimatedBilling(site))}</td>
+                                </tr>
+                              )
+                            })}
+                            {reseller.sites.length === 0 && (
+                              <tr>
+                                <td colSpan={8} className="px-3 py-4 text-center text-sm text-[#4f6781]">
+                                  No sites for this reseller.
+                                </td>
+                              </tr>
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+
+            <div className="mt-10">
+              <h2 className="text-2xl font-semibold tracking-tight text-[#015596]">Pricing PDFs</h2>
+              <p className="mt-2 text-sm/6 text-[#4f6781]">
+                View pricing references directly below or download a copy.
+              </p>
+
+              <div className="mt-4 space-y-6">
+                {PRICING_PDF_DOCUMENTS.map((document) => (
+                  <article key={document.filePath} className="rounded-xl border border-[#d7e4ee] bg-[#f8fbfe] p-5">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <h3 className="text-lg font-semibold text-[#123458]">{document.title}</h3>
+                        <p className="mt-2 text-sm/6 text-[#4f6781]">{document.summary}</p>
+                        <p className="mt-3 text-xs font-semibold tracking-wide text-[#123458] uppercase">File: {document.fileName}</p>
+                      </div>
+                      <a
+                        href={document.filePath}
+                        download={document.fileName}
+                        className="inline-flex items-center justify-center rounded-full border border-[#0e7c86] bg-[#0e7c86] px-5 py-2 text-sm font-semibold text-white transition hover:border-[#0b6670] hover:bg-[#0b6670]"
+                      >
+                        Download PDF
+                      </a>
+                    </div>
+
+                    <div className="mt-4 overflow-hidden rounded-lg border border-[#d7e4ee] bg-white">
+                      <iframe src={`${document.filePath}#view=FitH`} title={document.title} className="h-[26rem] w-full" />
+                    </div>
+                  </article>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'training' && (
+          <div className="w-full rounded-[var(--radius-card)] border border-[#d9ece6] bg-white/96 p-6 shadow-[0_24px_56px_rgb(18_52_88/10%)] sm:p-10">
+            <div className="mx-auto flex max-w-5xl flex-col gap-4">
+              <h1 className="text-4xl font-semibold tracking-tight text-balance text-[#015596] sm:text-5xl">Training Hub</h1>
+              <p className="text-lg/8 text-[#4f6781]">
+                Quick access to reseller onboarding videos and documentation.
+              </p>
+            </div>
+
+            <MotionReveal className="mt-8 grid gap-4 md:grid-cols-3" y={14} amount={0.15}>
+              <Link
+                href="/docs"
+                className="rounded-xl border border-[#d7e4ee] bg-[#f8fbfe] px-4 py-3 text-sm font-semibold text-[#123458] transition hover:border-[#0e7c86] hover:bg-white"
+              >
+                Open Documentation
+              </Link>
+              <Link
+                href="/dashboard?tab=sites"
+                className="rounded-xl border border-[#d7e4ee] bg-[#f8fbfe] px-4 py-3 text-sm font-semibold text-[#123458] transition hover:border-[#0e7c86] hover:bg-white"
+              >
+                Open Customer Sites
+              </Link>
+              <Link
+                href="/dashboard?tab=pricing"
+                className="rounded-xl border border-[#d7e4ee] bg-[#f8fbfe] px-4 py-3 text-sm font-semibold text-[#123458] transition hover:border-[#0e7c86] hover:bg-white"
+              >
+                Open Pricing Calculator
+              </Link>
+            </MotionReveal>
+
+            <div className="mt-8 rounded-xl border border-[#d7e4ee] bg-[#f8fbfe] p-5">
+              <h2 className="text-xl font-semibold text-[#123458]">Training Videos</h2>
+              <p className="mt-2 text-sm/6 text-[#4f6781]">
+                Configure `NEXT_PUBLIC_TRAINING_VIDEO_1_ID` to `_3_ID` to embed your YouTube training videos.
+              </p>
+
+              {TRAINING_VIDEO_IDS.length === 0 && (
+                <div className="mt-4 rounded-lg border border-[#d7e4ee] bg-white px-4 py-3 text-sm text-[#4f6781]">
+                  No videos configured yet. Add YouTube IDs in `.env.local` and restart `npm run dev`.
+                </div>
+              )}
+
+              {TRAINING_VIDEO_IDS.length > 0 && (
+                <div className="mt-4 grid gap-4 lg:grid-cols-2">
+                  {TRAINING_VIDEO_IDS.map((videoId, index) => (
+                    <MotionReveal key={videoId} delay={(index % 4) * 0.06} y={12} amount={0.2}>
+                      <div className="overflow-hidden rounded-lg border border-[#d7e4ee] bg-white">
+                        <iframe
+                          src={`https://www.youtube.com/embed/${videoId}`}
+                          title={`Training video ${index + 1}`}
+                          className="h-64 w-full"
+                          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                          allowFullScreen
+                        />
+                      </div>
+                    </MotionReveal>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       </Container>
     </section>
   )

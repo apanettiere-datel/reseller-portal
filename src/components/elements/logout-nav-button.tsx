@@ -1,6 +1,8 @@
 'use client'
 
 import { Button } from '@/components/elements/button'
+import { getApiUrl } from '@/lib/public-api'
+import { clearPortalSessionIdentity } from '@/lib/portal-session'
 import { clsx } from 'clsx/lite'
 import { useRouter } from 'next/navigation'
 import { useState } from 'react'
@@ -14,7 +16,11 @@ export function LogoutNavButton({ className }: { className?: string }) {
     setSubmitting(true)
 
     try {
-      await fetch('/api/auth/logout', { method: 'POST' })
+      await fetch(getApiUrl('/api/auth/logout'), {
+        method: 'POST',
+        credentials: 'include',
+      })
+      clearPortalSessionIdentity()
       router.push('/login')
       router.refresh()
     } finally {
@@ -28,7 +34,7 @@ export function LogoutNavButton({ className }: { className?: string }) {
       color="light"
       onClick={handleLogout}
       disabled={submitting}
-      className={clsx('hidden xl:inline-flex', className)}
+      className={clsx('inline-flex', className)}
     >
       {submitting ? 'Signing out...' : 'Logout'}
     </Button>

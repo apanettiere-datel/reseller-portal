@@ -1,4 +1,5 @@
 import Image from 'next/image'
+import { redirect } from 'next/navigation'
 
 import { ButtonLink, SoftButtonLink } from '@/components/elements/button'
 import { Link } from '@/components/elements/link'
@@ -10,7 +11,17 @@ import { HeroLeftAlignedWithDemo } from '@/components/sections/hero-left-aligned
 import { Stat, StatsWithGraph } from '@/components/sections/stats-with-graph'
 import { Testimonial, TestimonialThreeColumnGrid } from '@/components/sections/testimonials-three-column-grid'
 
+const forceLoginRoot = ['1', 'true', 'yes', 'on'].includes(
+  String(process.env.NEXT_PUBLIC_FORCE_LOGIN_ROOT ?? '')
+    .trim()
+    .toLowerCase(),
+)
+
 export default function Page() {
+  if (forceLoginRoot) {
+    redirect('/login')
+  }
+
   return (
     <>
       <HeroLeftAlignedWithDemo
