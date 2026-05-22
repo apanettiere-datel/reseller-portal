@@ -8,10 +8,17 @@ import {
   estimateStorageMonthlyCost,
   estimateTranscriptionMonthlyCost,
 } from '@/lib/cloudsweet-pricing'
+import { fetchRateCard, type RateCardProduct } from '@/lib/reseller-api'
 import { getApiUrl } from '@/lib/public-api'
 import Link from 'next/link'
 import { usePathname, useRouter, useSearchParams } from 'next/navigation'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react'
+
+const BillingTab = lazy(() => import('@/components/sections/billing-tab').then(m => ({ default: m.BillingTab })))
+const AdminInvoicesTab = lazy(() => import('@/components/sections/admin-invoices-tab').then(m => ({ default: m.AdminInvoicesTab })))
+const AdminPricingTab = lazy(() => import('@/components/sections/admin-pricing-tab').then(m => ({ default: m.AdminPricingTab })))
+const AdminResellersTab = lazy(() => import('@/components/sections/admin-resellers-tab').then(m => ({ default: m.AdminResellersTab })))
+const PricingCalculator = lazy(() => import('@/components/sections/admin-pricing-tab').then(m => ({ default: m.PricingCalculator })))
 
 type UsagePeriod = {
   type: string
@@ -43,6 +50,15 @@ type UsageAggregate = {
   }
 }
 
+type SiteFeatures = {
+  recording: boolean
+  transcription: boolean
+  real_time: boolean
+  real_time_licenses: number
+  ai_analytics: boolean
+  ai_licenses: number
+}
+
 type UsageSite = {
   site_id: number
   customer_name: string
@@ -50,6 +66,7 @@ type UsageSite = {
   domain: string | null
   enabled: boolean
   billing_user_count?: number
+  features?: SiteFeatures
   base_cost?: number
   base_rec_cost?: number
   full_ai_cost?: number
@@ -63,6 +80,7 @@ type UsageSite = {
 
 type AdminReseller = {
   reseller_id: string
+  reseller_name: string
   reseller_db_id: number
   subtotal: UsageAggregate
   sites: UsageSite[]
@@ -79,6 +97,7 @@ type ResellerUsagePayload = {
   scope: 'reseller'
   period: UsagePeriod
   reseller_id: string
+  reseller_name: string
   total: UsageAggregate
   sites: UsageSite[]
 }
@@ -90,7 +109,7 @@ type UsageError = {
 }
 
 type LoginAsPayload = {
-  token: string
+  exchange_token: string
   login_type?: string
   site_id: number
   expires_in?: number
@@ -122,7 +141,7 @@ type LoginAsError = {
 
 type ExportFormat = 'excel'
 type UsageFilterMode = 'month' | 'ytd' | 'custom'
-type DashboardTab = 'usage' | 'pricing' | 'sites' | 'training'
+type DashboardTab = 'usage' | 'pricing' | 'sites' | 'training' | 'billing' | 'admin-invoices' | 'admin-pricing' | 'admin-resellers'
 type SiteStatusFilter = 'all' | 'enabled' | 'disabled'
 
 type UsageFilter = {
@@ -343,23 +362,9 @@ function buildCustomerSiteLoginUrl(domain: string | null, payload: LoginAsPayloa
     if (loginPath) {
       url.pathname = loginPath
     }
-    setLoginQueryParam(url, 'token', payload.token)
+    setLoginQueryParam(url, 'exchange_token', payload.exchange_token)
     setLoginQueryParam(url, 'login_type', payload.login_type || 'clsw')
     setLoginQueryParam(url, 'site_id', payload.site_id)
-    setLoginQueryParam(url, 'expires_in', payload.expires_in)
-    setLoginQueryParam(url, 'role', payload.role)
-    setLoginQueryParam(url, 'image_url', payload.image_url)
-    setLoginQueryParam(url, 'favicon_url', payload.favicon_url)
-    setLoginQueryParam(url, 'favicon_text', payload.favicon_text)
-    setLoginQueryParam(url, 'costing_enabled', payload.costing_enabled)
-    setLoginQueryParam(url, 'recording_enabled', payload.recording_enabled)
-    setLoginQueryParam(url, 'call_handling_metrics_enabled', payload.call_handling_metrics_enabled)
-    setLoginQueryParam(url, 'real_time_licenses', payload.real_time_licenses)
-    setLoginQueryParam(url, 'legacy_cr', payload.legacy_cr)
-    setLoginQueryParam(url, 'site_display_name', payload.site_display_name)
-    setLoginQueryParam(url, 'ai_analytics_enabled', payload.ai_analytics_enabled)
-    setLoginQueryParam(url, 'ai_license_count', payload.ai_license_count)
-    setLoginQueryParam(url, 'user_permissions', normalizeUserPermissions(payload.user_permissions))
     return url.toString()
   } catch {
     return null
@@ -389,6 +394,10 @@ function normalizeDashboardTab(value: string | null): DashboardTab {
   if (normalized === 'pricing') return 'pricing'
   if (normalized === 'sites') return 'sites'
   if (normalized === 'training') return 'training'
+  if (normalized === 'billing') return 'billing'
+  if (normalized === 'admin-invoices') return 'admin-invoices'
+  if (normalized === 'admin-pricing') return 'admin-pricing'
+  if (normalized === 'admin-resellers') return 'admin-resellers'
   return 'usage'
 }
 
@@ -631,6 +640,16 @@ export function DashboardHomeSection() {
   const [pricingSearchInput, setPricingSearchInput] = useState('')
   const [pricingStatusFilter, setPricingStatusFilter] = useState<SiteStatusFilter>('all')
   const [pricingResellerFilter, setPricingResellerFilter] = useState('all')
+
+  const [rateCardProducts, setRateCardProducts] = useState<RateCardProduct[]>([])
+  const [whatIfOpen, setWhatIfOpen] = useState(false)
+  const [whatIfRealtime, setWhatIfRealtime] = useState(false)
+  const [whatIfRealtimeAgents, setWhatIfRealtimeAgents] = useState(5)
+  const [whatIfAi, setWhatIfAi] = useState(false)
+  const [whatIfAiAgents, setWhatIfAiAgents] = useState(5)
+  const [whatIfRedaction, setWhatIfRedaction] = useState(false)
+  const [whatIfRedactionHours, setWhatIfRedactionHours] = useState(50)
+
   const [appliedFilter, setAppliedFilter] = useState<UsageFilter>({
     mode: 'month',
     billingMonth: getCurrentMonthValue(),
@@ -714,9 +733,73 @@ export function DashboardHomeSection() {
     return summarizeSitePricing(data.sites)
   }, [data])
 
-  const adminResellerIds = useMemo(() => {
+  useEffect(() => {
+    if (activeTab === 'pricing') {
+      fetchRateCard()
+        .then(d => setRateCardProducts(d.products))
+        .catch(() => {})
+    }
+  }, [activeTab])
+
+  const rateCardMap = useMemo(() => {
+    const m = new Map<string, RateCardProduct>()
+    for (const p of rateCardProducts) m.set(p.product_code, p)
+    return m
+  }, [rateCardProducts])
+
+  const existingFeatures = useMemo(() => {
+    const sites = data?.scope === 'reseller' ? data.sites : []
+    const rtSites = sites.filter(s => s.features?.real_time)
+    const aiSites = sites.filter(s => s.features?.ai_analytics)
+    return {
+      realtime: { count: rtSites.length, totalLicenses: rtSites.reduce((s, site) => s + (site.features?.real_time_licenses ?? 0), 0) },
+      ai: { count: aiSites.length, totalLicenses: aiSites.reduce((s, site) => s + (site.features?.ai_licenses ?? 0), 0) },
+      total: sites.length,
+    }
+  }, [data])
+
+  const whatIfAddonCost = useMemo(() => {
+    let total = 0
+    const items: { label: string; qty: number; existing: number; unit: string; rate: number; total: number }[] = []
+
+    if (whatIfRealtime) {
+      const rt = rateCardMap.get('HRT500')
+      if (rt) {
+        const existing = existingFeatures.realtime.totalLicenses
+        const qty = Math.max(whatIfRealtimeAgents, rt.min_qty || 0)
+        const newQty = Math.max(0, qty - existing)
+        const cost = newQty * rt.partner_price
+        items.push({ label: 'Real-time monitoring', qty, existing, unit: 'agents', rate: rt.partner_price, total: cost })
+        total += cost
+      }
+    }
+
+    if (whatIfAi) {
+      const ai = rateCardMap.get('HAIAGENT')
+      if (ai) {
+        const existing = existingFeatures.ai.totalLicenses
+        const newQty = Math.max(0, whatIfAiAgents - existing)
+        const cost = newQty * ai.partner_price
+        items.push({ label: 'AI / LLM analytics', qty: whatIfAiAgents, existing, unit: 'agents', rate: ai.partner_price, total: cost })
+        total += cost
+      }
+    }
+
+    if (whatIfRedaction) {
+      const r = rateCardMap.get('HAIREDACT')
+      if (r) {
+        const cost = whatIfRedactionHours * r.partner_price
+        items.push({ label: 'PII redaction', qty: whatIfRedactionHours, existing: 0, unit: 'hrs/mo', rate: r.partner_price, total: cost })
+        total += cost
+      }
+    }
+
+    return { total, items }
+  }, [whatIfRealtime, whatIfRealtimeAgents, whatIfAi, whatIfAiAgents, whatIfRedaction, whatIfRedactionHours, rateCardMap, existingFeatures])
+
+  const adminResellerOptions = useMemo(() => {
     if (!data || data.scope !== 'admin') return []
-    return data.resellers.map((reseller) => reseller.reseller_id)
+    return data.resellers.map((reseller) => ({ id: reseller.reseller_id, name: reseller.reseller_name || reseller.reseller_id }))
   }, [data])
 
   const normalizedSiteSearch = useMemo(() => normalizeSiteSearchValue(siteSearchInput), [siteSearchInput])
@@ -734,6 +817,7 @@ export function DashboardHomeSection() {
       .filter((reseller) => siteResellerFilter === 'all' || reseller.reseller_id === siteResellerFilter)
       .map((reseller) => ({
         reseller_id: reseller.reseller_id,
+        reseller_name: reseller.reseller_name || reseller.reseller_id,
         reseller_db_id: reseller.reseller_db_id,
         sites: reseller.sites.filter((site) => siteMatchesFilter(site, normalizedSiteSearch, siteStatusFilter)),
       }))
@@ -752,6 +836,7 @@ export function DashboardHomeSection() {
       .filter((reseller) => pricingResellerFilter === 'all' || reseller.reseller_id === pricingResellerFilter)
       .map((reseller) => ({
         reseller_id: reseller.reseller_id,
+        reseller_name: reseller.reseller_name || reseller.reseller_id,
         reseller_db_id: reseller.reseller_db_id,
         sites: reseller.sites.filter((site) => siteMatchesFilter(site, normalizedPricingSearch, pricingStatusFilter)),
       }))
@@ -946,22 +1031,13 @@ export function DashboardHomeSection() {
         throw new Error(message)
       }
 
-      if (!payload || !('token' in payload) || !payload.token) {
+      if (!payload || !('exchange_token' in payload) || !payload.exchange_token) {
         throw new Error('Invalid login response from API.')
       }
 
       const targetUrl = buildCustomerSiteLoginUrl(site.domain, payload)
       if (!targetUrl) {
         throw new Error(`Invalid site domain for ${site.customer_name}.`)
-      }
-
-      try {
-        const target = new URL(targetUrl)
-        if (isLocalHostName(target.hostname)) {
-          primeLocalCustomerAuthCookies(payload.token, payload.login_type || 'clsw', payload.expires_in ?? 3600)
-        }
-      } catch {
-        // Ignore URL parsing failures here; navigation handles final validation.
       }
 
       try {
@@ -1001,8 +1077,76 @@ export function DashboardHomeSection() {
     <section className="relative isolate py-12 sm:py-16">
       <Container>
         <div className="mb-6 rounded-[var(--radius-card)] border border-[#d7e4ee] bg-white/96 p-5 shadow-[0_8px_24px_rgb(18_52_88/8%)] sm:p-6">
-          <p className="text-xs font-semibold tracking-[0.12em] text-[#0e7c86] uppercase">Reseller Dashboard</p>
-          <div className="mt-3 inline-flex rounded-full border border-[#d7e4ee] bg-[#f4f8fb] p-1">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div>
+              <p className="text-xs font-bold uppercase tracking-[0.11em] text-[#0e7c86]">
+                {data?.scope === 'admin' ? 'DATEL Admin Console' : 'Reseller Dashboard'}
+              </p>
+              <h1 className="mt-2 text-2xl font-semibold tracking-tight text-[#015596] sm:text-3xl">
+                Welcome back{data?.scope === 'reseller' && data.reseller_name ? `, ${data.reseller_name}` : ''}.
+              </h1>
+              <p className="mt-1 text-sm text-[#4f6781]">
+                {data?.scope === 'admin'
+                  ? `${allSites.length} site${allSites.length !== 1 ? 's' : ''} across ${data.resellers?.length ?? 0} reseller${(data.resellers?.length ?? 0) !== 1 ? 's' : ''}.`
+                  : `${allSites.length} customer site${allSites.length !== 1 ? 's' : ''} · billing managed by DATEL.`}
+              </p>
+            </div>
+            {data?.scope === 'admin' && (
+              <span className="inline-flex rounded-full border border-[#0e7c86] bg-[#0e7c86] px-3 py-1 text-xs font-semibold tracking-wide text-white uppercase">
+                Admin View
+              </span>
+            )}
+          </div>
+
+          {data && totals && (
+            <div className="mt-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
+              <div className="rounded-xl border border-[#d7e4ee] bg-[#f8fbfe] p-4">
+                <p className="text-xs font-semibold text-[#4f6781]">
+                  {data.scope === 'admin' ? 'Active sites' : 'Customer sites'}
+                </p>
+                <p className="mt-1 text-2xl font-bold text-[#0b1b2b]">
+                  {allSites.filter(s => s.enabled).length}
+                </p>
+                <p className="mt-0.5 text-xs text-[#4f6781]">
+                  of {allSites.length} · {allSites.filter(s => !s.enabled).length} disabled
+                </p>
+              </div>
+
+              <div className="rounded-xl border border-[#d7e4ee] bg-[#eef8f7] p-4">
+                <p className="text-xs font-semibold text-[#4f6781]">
+                  {data.scope === 'admin' ? 'Period transcription' : 'Calls transcribed'}
+                </p>
+                <p className="mt-1 text-2xl font-bold text-[#0b1b2b]">
+                  {formatHours(totals.transcription_hours)} <span className="text-sm font-medium text-[#4f6781]">hrs</span>
+                </p>
+                <p className="mt-0.5 text-xs text-[#4f6781]">
+                  {data.period?.billing_month || 'Current period'}
+                </p>
+              </div>
+
+              <div className="rounded-xl border border-[#d7e4ee] bg-[#f8fbfe] p-4">
+                <p className="text-xs font-semibold text-[#4f6781]">Recording storage</p>
+                <p className="mt-1 text-2xl font-bold text-[#0b1b2b]">
+                  {formatHours(totals.current_storage.total_duration_hours)} <span className="text-sm font-medium text-[#4f6781]">hrs</span>
+                </p>
+                <p className="mt-0.5 text-xs text-[#4f6781]">
+                  {formatInteger(totals.current_storage.total_recordings)} recordings
+                </p>
+              </div>
+
+              <div className="rounded-xl border border-[#d7e4ee] bg-[#f8fbfe] p-4">
+                <p className="text-xs font-semibold text-[#4f6781]">Estimated billing</p>
+                <p className="mt-1 text-2xl font-bold text-[#0b1b2b]">
+                  {formatCurrency(allPricingTotals.usageOnly)}
+                </p>
+                <p className="mt-0.5 text-xs text-[#4f6781]">
+                  Usage-based · transcription + recording + storage
+                </p>
+              </div>
+            </div>
+          )}
+
+          <div className="mt-5 inline-flex flex-wrap rounded-full border border-[#d7e4ee] bg-[#f4f8fb] p-1">
             <button
               type="button"
               onClick={() => handleTabChange('usage')}
@@ -1039,6 +1183,46 @@ export function DashboardHomeSection() {
             >
               Training
             </button>
+            <button
+              type="button"
+              onClick={() => handleTabChange('billing')}
+              className={`rounded-full px-4 py-2 text-sm font-semibold transition ${
+                activeTab === 'billing' ? 'bg-[#015596] text-white' : 'text-[#123458] hover:bg-[#e8f1f8]'
+              }`}
+            >
+              Billing
+            </button>
+            {data?.scope === 'admin' && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => handleTabChange('admin-invoices')}
+                  className={`rounded-full px-4 py-2 text-sm font-semibold transition ${
+                    activeTab === 'admin-invoices' ? 'bg-[#015596] text-white' : 'text-[#123458] hover:bg-[#e8f1f8]'
+                  }`}
+                >
+                  Invoices
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleTabChange('admin-pricing')}
+                  className={`rounded-full px-4 py-2 text-sm font-semibold transition ${
+                    activeTab === 'admin-pricing' ? 'bg-[#015596] text-white' : 'text-[#123458] hover:bg-[#e8f1f8]'
+                  }`}
+                >
+                  Pricing Config
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleTabChange('admin-resellers')}
+                  className={`rounded-full px-4 py-2 text-sm font-semibold transition ${
+                    activeTab === 'admin-resellers' ? 'bg-[#015596] text-white' : 'text-[#123458] hover:bg-[#e8f1f8]'
+                  }`}
+                >
+                  Resellers
+                </button>
+              </>
+            )}
           </div>
         </div>
 
@@ -1135,9 +1319,26 @@ export function DashboardHomeSection() {
           </div>
         )}
 
-        <div className="mt-4 rounded-xl border border-[#d9ece6] bg-[#f7fcfa] px-4 py-3 text-sm text-[#4f6781]">
-          Transcription hours come from `ai_analytics_usage_monthly` for the selected billing month. Period recording is date-filtered, and current storage is a live snapshot (not date-filtered). Estimated billing totals use: transcription cost + period recording cost + storage cost.
-        </div>
+        {data?.scope === 'reseller' && (
+          <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3">
+            <p className="text-sm font-semibold text-amber-800">How billing works</p>
+            <div className="mt-1 grid gap-2 sm:grid-cols-2">
+              <div className="rounded-lg border border-amber-100 bg-white/60 px-3 py-2">
+                <p className="text-xs font-bold text-amber-700 uppercase">Current Month Usage</p>
+                <p className="mt-0.5 text-xs text-amber-900">The usage shown below is what you are accumulating right now. These charges will appear as <strong>arrears on next month&apos;s invoice</strong>, not this month&apos;s.</p>
+              </div>
+              <div className="rounded-lg border border-amber-100 bg-white/60 px-3 py-2">
+                <p className="text-xs font-bold text-amber-700 uppercase">Previous Month (Arrears)</p>
+                <p className="mt-0.5 text-xs text-amber-900">Your latest invoice includes usage charges from the <strong>previous month</strong> billed in arrears, plus fixed subscription fees for the current month. This is why totals may differ month-to-month.</p>
+              </div>
+            </div>
+          </div>
+        )}
+        {data?.scope === 'admin' && (
+          <div className="mt-4 rounded-xl border border-[#d9ece6] bg-[#f7fcfa] px-4 py-3 text-sm text-[#4f6781]">
+            Usage data for the selected period. Transcription &amp; recording are date-filtered; storage is a live snapshot. Usage charges are billed one month in arrears.
+          </div>
+        )}
 
         {errorMessage && (
           <div className="mt-8 max-w-xl rounded-xl border border-[#ff9f01]/35 bg-[#fff7eb] px-4 py-3 text-sm/6 text-[#123458]">
@@ -1154,7 +1355,7 @@ export function DashboardHomeSection() {
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
               <div className="rounded-xl border border-[#d9ece6] bg-[#f7fcfa] px-4 py-3">
                 <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">
-                  {data?.scope === 'admin' ? 'Grand Total Transcription (Period)' : 'Transcription (Period)'}
+                  {data?.scope === 'admin' ? 'Grand Total Transcription (Period)' : 'Current Month Transcription'}
                 </p>
                 <p className="mt-1 text-2xl font-semibold text-[#0e7c86]">{formatHours(totals.transcription_hours)} hrs</p>
                 <p className="text-sm text-[#4f6781]">{formatCurrency(allPricingTotals.estimatedTranscriptionCost)}</p>
@@ -1162,7 +1363,7 @@ export function DashboardHomeSection() {
               </div>
               <div className="rounded-xl border border-[#d7e4ee] bg-[#f4f8fb] px-4 py-3">
                 <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">
-                  {data?.scope === 'admin' ? 'Grand Total Period Recording' : 'Period Recording'}
+                  {data?.scope === 'admin' ? 'Grand Total Period Recording' : 'Current Month Recording'}
                 </p>
                 <p className="mt-1 text-2xl font-semibold text-[#015596]">{formatHours(totals.period_recording.recording_hours)} hrs</p>
                 <p className="text-sm text-[#4f6781]">{formatCurrency(allPricingTotals.estimatedRecordingCost)}</p>
@@ -1170,7 +1371,7 @@ export function DashboardHomeSection() {
               </div>
               <div className="rounded-xl border border-[#d7e4ee] bg-[#f4f8fb] px-4 py-3">
                 <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">
-                  {data?.scope === 'admin' ? 'Grand Total Current Storage' : 'Current Storage'}
+                  {data?.scope === 'admin' ? 'Grand Total Current Storage' : 'Current Storage (Live)'}
                 </p>
                 <p className="mt-1 text-2xl font-semibold text-[#015596]">{formatHours(totals.current_storage.total_duration_hours)} hrs</p>
                 <p className="text-sm text-[#4f6781]">{formatCurrency(allPricingTotals.estimatedStorageCost)}</p>
@@ -1178,10 +1379,10 @@ export function DashboardHomeSection() {
               </div>
               <div className="rounded-xl border border-[#d9ece6] bg-[#f7fcfa] px-4 py-3">
                 <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">
-                  {data?.scope === 'admin' ? 'Grand Total Estimated Billing' : 'Estimated Billing'}
+                  {data?.scope === 'admin' ? 'Grand Total Estimated Billing' : 'Est. Next Invoice Arrears'}
                 </p>
                 <p className="mt-1 text-2xl font-semibold text-[#0e7c86]">{formatCurrency(allPricingTotals.usageOnly)}</p>
-                <p className="text-xs text-[#4f6781]">Usage-only: transcription + recording + storage</p>
+                <p className="text-xs text-[#4f6781]">{data?.scope === 'reseller' ? 'Will appear on next month’s invoice' : 'Usage-only: transcription + recording + storage'}</p>
                 <p className="mt-1 text-xs font-semibold text-[#123458]">Full AI bundle est: {formatCurrency(allBundleTotals.fullAiSuite)}</p>
               </div>
             </div>
@@ -1191,7 +1392,7 @@ export function DashboardHomeSection() {
         {!loading && data?.scope === 'reseller' && (
           <div className="mt-10 space-y-6">
             <div className="rounded-xl border border-[#d7e4ee] bg-white px-4 py-3">
-              <p className="text-sm/6 font-semibold text-[#123458]">Reseller ID: {data.reseller_id}</p>
+              <p className="text-sm/6 font-semibold text-[#123458]">Reseller: {data.reseller_name || data.reseller_id}</p>
               <p className="text-sm text-[#4f6781]">{data.sites.length} sites</p>
               <p className="text-sm font-semibold text-[#0e7c86]">Estimated Billing: {formatCurrency(resellerBundleTotals?.usageOnly ?? 0)}</p>
               {resellerBundleTotals && (
@@ -1300,7 +1501,7 @@ export function DashboardHomeSection() {
               return (
                 <div key={reseller.reseller_db_id} className="rounded-xl border border-[#d7e4ee] bg-white p-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <p className="text-base font-semibold text-[#0b1b2b]">Reseller {reseller.reseller_id}</p>
+                    <p className="text-base font-semibold text-[#0b1b2b]">{reseller.reseller_name}</p>
                     <p className="text-sm text-[#4f6781]">{reseller.sites.length} sites</p>
                   </div>
 
@@ -1464,9 +1665,9 @@ export function DashboardHomeSection() {
                       className="mt-1 block w-full rounded-lg border border-[#d7e4ee] bg-white px-3 py-2 text-sm text-[#0b1b2b]"
                     >
                       <option value="all">All resellers</option>
-                      {adminResellerIds.map((resellerId) => (
-                        <option key={`sites-filter-${resellerId}`} value={resellerId}>
-                          {resellerId}
+                      {adminResellerOptions.map((r) => (
+                        <option key={`sites-filter-${r.id}`} value={r.id}>
+                          {r.name}
                         </option>
                       ))}
                     </select>
@@ -1498,7 +1699,7 @@ export function DashboardHomeSection() {
             {!loading && data?.scope === 'reseller' && (
               <div className="mt-10 space-y-6">
                 <div className="rounded-xl border border-[#d7e4ee] bg-white px-4 py-3">
-                  <p className="text-sm/6 font-semibold text-[#123458]">Reseller ID: {data.reseller_id}</p>
+                  <p className="text-sm/6 font-semibold text-[#123458]">Reseller: {data.reseller_name || data.reseller_id}</p>
                   <p className="text-sm text-[#4f6781]">{filteredSitesResellerRows.length} linked customer sites</p>
                 </div>
 
@@ -1570,7 +1771,7 @@ export function DashboardHomeSection() {
                 {filteredSitesAdminResellers.map((reseller) => (
                   <div key={`sites-admin-${reseller.reseller_db_id}`} className="rounded-xl border border-[#d7e4ee] bg-white p-4">
                     <div className="flex items-center justify-between gap-2">
-                      <p className="text-base font-semibold text-[#0b1b2b]">Reseller {reseller.reseller_id}</p>
+                      <p className="text-base font-semibold text-[#0b1b2b]">{reseller.reseller_name}</p>
                       <p className="text-sm text-[#4f6781]">{reseller.sites.length} sites</p>
                     </div>
 
@@ -1641,149 +1842,91 @@ export function DashboardHomeSection() {
         )}
 
         {activeTab === 'pricing' && (
-          <div className="w-full rounded-[var(--radius-card)] border border-[#d9ece6] bg-white/96 p-6 shadow-[0_24px_56px_rgb(18_52_88/10%)] sm:p-10">
-            <div className="mx-auto flex max-w-5xl flex-col gap-4">
-              <h1 className="text-4xl font-semibold tracking-tight text-balance text-[#015596] sm:text-5xl">Pricing Calculator</h1>
-              <p className="text-lg/8 text-[#4f6781]">
-                Live pricing view powered by `/api/accounting/hours`. Pricing is calculated in this portal from usage hours and the shared tier matrix.
+          <div className="w-full space-y-6">
+            {/* Cost Estimator — primary content for resellers */}
+            <div className="rounded-[var(--radius-card)] border border-[#d9ece6] bg-white/96 p-6 shadow-[0_24px_56px_rgb(18_52_88/10%)] sm:p-10">
+              <h2 className="text-lg font-semibold text-[#0b1b2b]">Cost Estimator</h2>
+              <p className="mt-1 text-sm text-[#4f6781]">
+                Toggle features and adjust quantities to estimate monthly costs per site.
               </p>
-              {data && (
-                <div className="rounded-xl border border-[#d7e4ee] bg-[#f4f8fb] px-4 py-3 text-sm text-[#123458]">
-                  Period: {data.period.start_date} to {data.period.end_date}
-                  {data.period.billing_month ? ` (${data.period.billing_month})` : ''}
-                </div>
-              )}
+              <div className="mt-5">
+                <Suspense fallback={<div className="rounded-xl border border-[#d7e4ee] bg-white px-4 py-6 text-sm text-[#4f6781]">Loading calculator...</div>}>
+                  <PricingCalculator />
+                </Suspense>
+              </div>
             </div>
 
-            {!loading && data && (
-              <div className="mt-6 grid gap-3 rounded-xl border border-[#d7e4ee] bg-[#f8fbfe] p-4 sm:grid-cols-2 lg:grid-cols-4">
-                <label className="text-sm/6 font-semibold text-[#123458]">
-                  Search site
-                  <input
-                    type="text"
-                    value={pricingSearchInput}
-                    onChange={(event) => setPricingSearchInput(event.target.value)}
-                    placeholder="Site ID, customer, display, domain"
-                    className="mt-1 block w-full rounded-lg border border-[#d7e4ee] bg-white px-3 py-2 text-sm text-[#0b1b2b]"
-                  />
-                </label>
-                <label className="text-sm/6 font-semibold text-[#123458]">
-                  Status
-                  <select
-                    value={pricingStatusFilter}
-                    onChange={(event) => setPricingStatusFilter(event.target.value as SiteStatusFilter)}
-                    className="mt-1 block w-full rounded-lg border border-[#d7e4ee] bg-white px-3 py-2 text-sm text-[#0b1b2b]"
-                  >
-                    <option value="all">All statuses</option>
-                    <option value="enabled">Enabled only</option>
-                    <option value="disabled">Disabled only</option>
-                  </select>
-                </label>
-                {data.scope === 'admin' && (
-                  <label className="text-sm/6 font-semibold text-[#123458]">
-                    Reseller
-                    <select
-                      value={pricingResellerFilter}
-                      onChange={(event) => setPricingResellerFilter(event.target.value)}
-                      className="mt-1 block w-full rounded-lg border border-[#d7e4ee] bg-white px-3 py-2 text-sm text-[#0b1b2b]"
-                    >
-                      <option value="all">All resellers</option>
-                      {adminResellerIds.map((resellerId) => (
-                        <option key={`pricing-filter-${resellerId}`} value={resellerId}>
-                          {resellerId}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                )}
-                <div className="rounded-lg border border-[#d7e4ee] bg-white px-3 py-2 text-sm text-[#123458] sm:col-span-2 lg:col-span-1">
-                  Filtered sites <span className="font-semibold">{filteredPricingTotals.siteCount}</span>
-                </div>
-              </div>
-            )}
-
-            {errorMessage && (
-              <div className="mt-8 max-w-xl rounded-xl border border-[#ff9f01]/35 bg-[#fff7eb] px-4 py-3 text-sm/6 text-[#123458]">
-                {errorMessage}
-              </div>
-            )}
-
-            {loading && (
-              <div className="mt-10 rounded-xl border border-[#d7e4ee] bg-white px-4 py-6 text-sm/6 text-[#4f6781]">Loading pricing...</div>
-            )}
-
-            {!loading && totals && (
-              <MotionReveal className="mt-10 rounded-xl border border-[#d7e4ee] bg-[#f8fbfe] px-4 py-3" y={10} amount={0.15}>
-                <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">
-                  Filtered Combined ({filteredPricingTotals.siteCount} sites)
-                </p>
-                <p className="mt-2 text-sm text-[#4f6781]">
-                  Base: <span className="font-semibold text-[#123458]">{formatCurrency(filteredPricingTotals.domainBase)}</span> · Base+Rec:{' '}
-                  <span className="font-semibold text-[#123458]">{formatCurrency(filteredPricingTotals.domainPlusRecording)}</span> · Full AI:{' '}
-                  <span className="font-semibold text-[#0e7c86]">{formatCurrency(filteredPricingTotals.fullAiSuite)}</span> · Usage-Only:{' '}
-                  <span className="font-semibold text-[#0e7c86]">{formatCurrency(filteredPricingTotals.usageOnly)}</span>
-                </p>
-              </MotionReveal>
-            )}
-
-            {!loading && totals && (
-              <div className="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                <div className="rounded-xl border border-[#d7e4ee] bg-[#f4f8fb] px-4 py-3">
-                  <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">
-                    {data?.scope === 'admin' ? 'Grand Total Bundle Base' : 'Bundle Base'}
-                  </p>
-                  <p className="mt-1 text-2xl font-semibold text-[#015596]">{formatCurrency(allBundleTotals.domainBase)}</p>
-                  <p className="text-xs text-[#4f6781]">Calculated from user tiers</p>
-                </div>
-                <div className="rounded-xl border border-[#d7e4ee] bg-[#f4f8fb] px-4 py-3">
-                  <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">
-                    {data?.scope === 'admin' ? 'Grand Total Base+Rec' : 'Base+Rec'}
-                  </p>
-                  <p className="mt-1 text-2xl font-semibold text-[#015596]">{formatCurrency(allBundleTotals.domainPlusRecording)}</p>
-                  <p className="text-xs text-[#4f6781]">Calculated from tiers + storage</p>
-                </div>
-                <div className="rounded-xl border border-[#d9ece6] bg-[#f7fcfa] px-4 py-3">
-                  <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">
-                    {data?.scope === 'admin' ? 'Grand Total Full AI' : 'Full AI'}
-                  </p>
-                  <p className="mt-1 text-2xl font-semibold text-[#0e7c86]">{formatCurrency(allBundleTotals.fullAiSuite)}</p>
-                  <p className="text-xs text-[#4f6781]">Calculated from tiers + usage</p>
-                </div>
-                <div className="rounded-xl border border-[#d9ece6] bg-[#f7fcfa] px-4 py-3">
-                  <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">
-                    {data?.scope === 'admin' ? 'Grand Total Usage-Only' : 'Usage-Only'}
-                  </p>
-                  <p className="mt-1 text-2xl font-semibold text-[#0e7c86]">{formatCurrency(allPricingTotals.usageOnly)}</p>
-                  <p className="text-xs text-[#4f6781]">Calculated from transcription + recording + storage</p>
-                </div>
-              </div>
-            )}
-
+            {/* Your Sites — site-level pricing breakdown */}
             {!loading && data?.scope === 'reseller' && (
-              <div className="mt-10 space-y-6">
-                <div className="rounded-xl border border-[#d7e4ee] bg-white px-4 py-3">
-                  <p className="text-sm/6 font-semibold text-[#123458]">Reseller ID: {data.reseller_id}</p>
-                  <p className="text-sm text-[#4f6781]">{filteredPricingResellerRows.length} sites</p>
-                  {resellerBundleTotals && (
-                    <p className="text-xs text-[#4f6781]">
-                      Bundle totals - Base: {formatCurrency(resellerBundleTotals.domainBase)} · Base+Rec:{' '}
-                      {formatCurrency(resellerBundleTotals.domainPlusRecording)} · Full AI: {formatCurrency(resellerBundleTotals.fullAiSuite)}
+              <div className="rounded-[var(--radius-card)] border border-[#d9ece6] bg-white/96 p-6 shadow-[0_24px_56px_rgb(18_52_88/10%)] sm:p-10">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-lg font-semibold text-[#0b1b2b]">Your Sites</h2>
+                    <p className="mt-1 text-sm text-[#4f6781]">
+                      {filteredPricingResellerRows.length} site{filteredPricingResellerRows.length !== 1 ? 's' : ''} · Billing period: {data.period.start_date} to {data.period.end_date}
                     </p>
-                  )}
+                  </div>
                 </div>
 
-                <div className="overflow-x-auto rounded-xl border border-[#d7e4ee]">
+                {filteredPricingResellerRows.length > 2 && (
+                  <div className="mt-4 grid gap-3 rounded-xl border border-[#d7e4ee] bg-[#f8fbfe] p-4 sm:grid-cols-2">
+                    <label className="text-sm/6 font-semibold text-[#123458]">
+                      Search
+                      <input
+                        type="text"
+                        value={pricingSearchInput}
+                        onChange={(event) => setPricingSearchInput(event.target.value)}
+                        placeholder="Site name, domain, ID..."
+                        className="mt-1 block w-full rounded-lg border border-[#d7e4ee] bg-white px-3 py-2 text-sm text-[#0b1b2b]"
+                      />
+                    </label>
+                    <label className="text-sm/6 font-semibold text-[#123458]">
+                      Status
+                      <select
+                        value={pricingStatusFilter}
+                        onChange={(event) => setPricingStatusFilter(event.target.value as SiteStatusFilter)}
+                        className="mt-1 block w-full rounded-lg border border-[#d7e4ee] bg-white px-3 py-2 text-sm text-[#0b1b2b]"
+                      >
+                        <option value="all">All statuses</option>
+                        <option value="enabled">Enabled only</option>
+                        <option value="disabled">Disabled only</option>
+                      </select>
+                    </label>
+                  </div>
+                )}
+
+                {resellerBundleTotals && (
+                  <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                    <div className="rounded-xl border border-[#d7e4ee] bg-[#f4f8fb] px-4 py-3">
+                      <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">Reporting</p>
+                      <p className="mt-1 text-xl font-semibold text-[#015596]">{formatCurrency(resellerBundleTotals.domainBase)}</p>
+                    </div>
+                    <div className="rounded-xl border border-[#d7e4ee] bg-[#f4f8fb] px-4 py-3">
+                      <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">Reporting + Recording</p>
+                      <p className="mt-1 text-xl font-semibold text-[#015596]">{formatCurrency(resellerBundleTotals.domainPlusRecording)}</p>
+                    </div>
+                    <div className="rounded-xl border border-[#d9ece6] bg-[#f7fcfa] px-4 py-3">
+                      <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">Full Suite (AI)</p>
+                      <p className="mt-1 text-xl font-semibold text-[#0e7c86]">{formatCurrency(resellerBundleTotals.fullAiSuite)}</p>
+                    </div>
+                    <div className="rounded-xl border border-[#d9ece6] bg-[#f7fcfa] px-4 py-3">
+                      <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">Current Usage</p>
+                      <p className="mt-1 text-xl font-semibold text-[#0e7c86]">{formatCurrency(allPricingTotals.usageOnly)}</p>
+                    </div>
+                  </div>
+                )}
+
+                <div className="mt-4 overflow-x-auto rounded-xl border border-[#d7e4ee]">
                   <table className="min-w-full divide-y divide-[#d7e4ee]">
                     <thead className="bg-[#f4f8fb]">
                       <tr>
-                        <th className="px-4 py-3 text-left text-xs font-semibold tracking-wide text-[#123458] uppercase">Site ID</th>
                         <th className="px-4 py-3 text-left text-xs font-semibold tracking-wide text-[#123458] uppercase">Site</th>
                         <th className="px-4 py-3 text-left text-xs font-semibold tracking-wide text-[#123458] uppercase">Domain</th>
                         <th className="px-4 py-3 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Users</th>
-                        <th className="px-4 py-3 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Base $</th>
-                        <th className="px-4 py-3 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Base+Rec $</th>
-                        <th className="px-4 py-3 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Full AI $</th>
-                        <th className="px-4 py-3 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Usage-Only $</th>
+                        <th className="px-4 py-3 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Reporting</th>
+                        <th className="px-4 py-3 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">+ Recording</th>
+                        <th className="px-4 py-3 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Full Suite</th>
+                        <th className="px-4 py-3 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Usage</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#eef4f8] bg-white">
@@ -1791,9 +1934,8 @@ export function DashboardHomeSection() {
                         const bundlePricing = getSiteBundleTotals(site)
                         return (
                           <tr key={`pricing-${site.site_id}`}>
-                            <td className="px-4 py-3 text-sm text-[#4f6781]">{site.site_id}</td>
                             <td className="px-4 py-3 text-sm text-[#0b1b2b]">{site.customer_name}</td>
-                            <td className="px-4 py-3 text-sm text-[#0b1b2b]">{site.domain || 'Not configured'}</td>
+                            <td className="px-4 py-3 text-sm text-[#4f6781]">{site.domain || '-'}</td>
                             <td className="px-4 py-3 text-right text-sm text-[#4f6781]">{formatInteger(site.billing_user_count ?? 0)}</td>
                             <td className="px-4 py-3 text-right text-sm text-[#123458]">{formatCurrency(bundlePricing.domainBase)}</td>
                             <td className="px-4 py-3 text-right text-sm text-[#123458]">{formatCurrency(bundlePricing.domainPlusRecording)}</td>
@@ -1804,7 +1946,7 @@ export function DashboardHomeSection() {
                       })}
                       {filteredPricingResellerRows.length === 0 && (
                         <tr>
-                          <td colSpan={8} className="px-4 py-8 text-center text-sm text-[#4f6781]">
+                          <td colSpan={7} className="px-4 py-8 text-center text-sm text-[#4f6781]">
                             No sites match the current filters.
                           </td>
                         </tr>
@@ -1812,104 +1954,340 @@ export function DashboardHomeSection() {
                     </tbody>
                   </table>
                 </div>
+
+                {/* What-if: Project add-on features */}
+                <div className="mt-6">
+                  <button
+                    type="button"
+                    onClick={() => setWhatIfOpen(!whatIfOpen)}
+                    className="flex w-full items-center justify-between rounded-xl border border-[#d7e4ee] bg-[#f8fbfe] px-5 py-3 text-left transition hover:bg-[#f0f5fa]"
+                  >
+                    <div>
+                      <p className="text-sm font-semibold text-[#123458]">What if I add more features?</p>
+                      <p className="text-xs text-[#4f6781]">Project costs for real-time, AI analytics, or redaction on top of your current plan</p>
+                    </div>
+                    <svg className={`h-5 w-5 shrink-0 text-[#4f6781] transition-transform ${whatIfOpen ? 'rotate-180' : ''}`} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M19 9l-7 7-7-7" /></svg>
+                  </button>
+
+                  {whatIfOpen && (
+                    <div className="mt-3 space-y-4 rounded-xl border border-[#d9ece6] bg-[#f7fcfa] p-5">
+                      <div className="grid gap-3 sm:grid-cols-3">
+                        <div className={`rounded-xl border p-4 transition-colors ${whatIfRealtime ? 'border-[#0e7c86]/30 bg-white' : 'border-[#d7e4ee] bg-white/60'}`}>
+                          <div className="flex items-start justify-between gap-3">
+                            <div>
+                              <p className={`text-sm font-semibold ${whatIfRealtime ? 'text-[#0b1b2b]' : 'text-[#4f6781]'}`}>Real-Time</p>
+                              <p className="mt-0.5 text-xs text-[#4f6781]">Live agent dashboards</p>
+                              {existingFeatures.realtime.count > 0 && (
+                                <p className="mt-1 text-xs font-medium text-[#0e7c86]">
+                                  Active on {existingFeatures.realtime.count} site{existingFeatures.realtime.count !== 1 ? 's' : ''} ({existingFeatures.realtime.totalLicenses} agents)
+                                </p>
+                              )}
+                            </div>
+                            <button type="button" role="switch" aria-checked={whatIfRealtime} onClick={() => setWhatIfRealtime(!whatIfRealtime)}
+                              className={`relative mt-0.5 h-6 w-11 shrink-0 rounded-full transition-colors ${whatIfRealtime ? 'bg-[#0e7c86]' : 'bg-[#d7e4ee]'}`}>
+                              <span className={`absolute top-0.5 left-0.5 h-5 w-5 rounded-full bg-white shadow-sm transition-transform ${whatIfRealtime ? 'translate-x-5' : ''}`} />
+                            </button>
+                          </div>
+                          {whatIfRealtime && (
+                            <label className="mt-3 flex items-center gap-2 text-xs text-[#4f6781]">
+                              Total agents
+                              <input type="number" min="1" value={whatIfRealtimeAgents} onChange={e => setWhatIfRealtimeAgents(Number(e.target.value))}
+                                className="w-16 rounded-md border border-[#d7e4ee] bg-white px-2 py-1 text-sm text-[#0b1b2b] outline-none focus:border-[#015596]" />
+                              {existingFeatures.realtime.totalLicenses > 0 && (
+                                <span className="text-[#0e7c86]">({existingFeatures.realtime.totalLicenses} existing)</span>
+                              )}
+                            </label>
+                          )}
+                        </div>
+
+                        <div className={`rounded-xl border p-4 transition-colors ${whatIfAi ? 'border-[#0e7c86]/30 bg-white' : 'border-[#d7e4ee] bg-white/60'}`}>
+                          <div className="flex items-start justify-between gap-3">
+                            <div>
+                              <p className={`text-sm font-semibold ${whatIfAi ? 'text-[#0b1b2b]' : 'text-[#4f6781]'}`}>AI / LLM</p>
+                              <p className="mt-0.5 text-xs text-[#4f6781]">Sentiment &amp; agent insights</p>
+                              {existingFeatures.ai.count > 0 && (
+                                <p className="mt-1 text-xs font-medium text-[#0e7c86]">
+                                  Active on {existingFeatures.ai.count} site{existingFeatures.ai.count !== 1 ? 's' : ''} ({existingFeatures.ai.totalLicenses} agents)
+                                </p>
+                              )}
+                            </div>
+                            <button type="button" role="switch" aria-checked={whatIfAi} onClick={() => setWhatIfAi(!whatIfAi)}
+                              className={`relative mt-0.5 h-6 w-11 shrink-0 rounded-full transition-colors ${whatIfAi ? 'bg-[#0e7c86]' : 'bg-[#d7e4ee]'}`}>
+                              <span className={`absolute top-0.5 left-0.5 h-5 w-5 rounded-full bg-white shadow-sm transition-transform ${whatIfAi ? 'translate-x-5' : ''}`} />
+                            </button>
+                          </div>
+                          {whatIfAi && (
+                            <label className="mt-3 flex items-center gap-2 text-xs text-[#4f6781]">
+                              Total agents
+                              <input type="number" min="1" value={whatIfAiAgents} onChange={e => setWhatIfAiAgents(Number(e.target.value))}
+                                className="w-16 rounded-md border border-[#d7e4ee] bg-white px-2 py-1 text-sm text-[#0b1b2b] outline-none focus:border-[#015596]" />
+                              {existingFeatures.ai.totalLicenses > 0 && (
+                                <span className="text-[#0e7c86]">({existingFeatures.ai.totalLicenses} existing)</span>
+                              )}
+                            </label>
+                          )}
+                        </div>
+
+                        <div className={`rounded-xl border p-4 transition-colors ${whatIfRedaction ? 'border-[#0e7c86]/30 bg-white' : 'border-[#d7e4ee] bg-white/60'}`}>
+                          <div className="flex items-start justify-between gap-3">
+                            <div>
+                              <p className={`text-sm font-semibold ${whatIfRedaction ? 'text-[#0b1b2b]' : 'text-[#4f6781]'}`}>Redaction</p>
+                              <p className="mt-0.5 text-xs text-[#4f6781]">Audio &amp; transcript PII</p>
+                            </div>
+                            <button type="button" role="switch" aria-checked={whatIfRedaction} onClick={() => setWhatIfRedaction(!whatIfRedaction)}
+                              className={`relative mt-0.5 h-6 w-11 shrink-0 rounded-full transition-colors ${whatIfRedaction ? 'bg-[#0e7c86]' : 'bg-[#d7e4ee]'}`}>
+                              <span className={`absolute top-0.5 left-0.5 h-5 w-5 rounded-full bg-white shadow-sm transition-transform ${whatIfRedaction ? 'translate-x-5' : ''}`} />
+                            </button>
+                          </div>
+                          {whatIfRedaction && (
+                            <label className="mt-3 flex items-center gap-2 text-xs text-[#4f6781]">
+                              Hours / mo
+                              <input type="number" min="0" value={whatIfRedactionHours} onChange={e => setWhatIfRedactionHours(Number(e.target.value))}
+                                className="w-20 rounded-md border border-[#d7e4ee] bg-white px-2 py-1 text-sm text-[#0b1b2b] outline-none focus:border-[#015596]" />
+                            </label>
+                          )}
+                        </div>
+                      </div>
+
+                      {whatIfAddonCost.items.length > 0 && (
+                        <div className="space-y-3">
+                          <div className="overflow-x-auto rounded-xl border border-[#d7e4ee]">
+                            <table className="min-w-full divide-y divide-[#d7e4ee]">
+                              <thead className="bg-[#f4f8fb]">
+                                <tr>
+                                  <th className="px-4 py-2 text-left text-xs font-semibold tracking-wide text-[#123458] uppercase">Feature</th>
+                                  <th className="px-4 py-2 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Target</th>
+                                  <th className="px-4 py-2 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Existing</th>
+                                  <th className="px-4 py-2 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Net new</th>
+                                  <th className="px-4 py-2 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Rate</th>
+                                  <th className="px-4 py-2 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Added cost</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-[#eef4f8] bg-white">
+                                {whatIfAddonCost.items.map(item => {
+                                  const netNew = Math.max(0, item.qty - item.existing)
+                                  return (
+                                    <tr key={item.label}>
+                                      <td className="px-4 py-2 text-sm text-[#0b1b2b]">{item.label}</td>
+                                      <td className="px-4 py-2 text-right text-sm tabular-nums text-[#4f6781]">{item.qty} {item.unit}</td>
+                                      <td className="px-4 py-2 text-right text-sm tabular-nums text-[#0e7c86]">{item.existing > 0 ? `${item.existing} ${item.unit}` : '-'}</td>
+                                      <td className="px-4 py-2 text-right text-sm tabular-nums font-medium text-[#0b1b2b]">{netNew} {item.unit}</td>
+                                      <td className="px-4 py-2 text-right text-sm tabular-nums text-[#4f6781]">{formatCurrency(item.rate)}</td>
+                                      <td className="px-4 py-2 text-right text-sm tabular-nums font-semibold text-[#0b1b2b]">{item.total > 0 ? `+${formatCurrency(item.total)}` : formatCurrency(0)}</td>
+                                    </tr>
+                                  )
+                                })}
+                              </tbody>
+                              <tfoot>
+                                <tr className="bg-[#f4f8fb]">
+                                  <td colSpan={5} className="px-4 py-2 text-right text-sm font-semibold text-[#123458]">Additional monthly cost</td>
+                                  <td className="px-4 py-2 text-right text-lg tabular-nums font-bold text-[#0e7c86]">+{formatCurrency(whatIfAddonCost.total)}</td>
+                                </tr>
+                              </tfoot>
+                            </table>
+                          </div>
+
+                          <div className="grid gap-3 sm:grid-cols-3">
+                            <div className="rounded-xl border border-[#d7e4ee] bg-white px-4 py-3">
+                              <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">Current monthly</p>
+                              <p className="mt-1 text-xl font-semibold text-[#015596]">{formatCurrency(resellerBundleTotals?.fullAiSuite ?? 0)}</p>
+                            </div>
+                            <div className="rounded-xl border border-[#ff9f01]/30 bg-[#fff7eb] px-4 py-3">
+                              <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">New add-ons</p>
+                              <p className="mt-1 text-xl font-semibold text-[#ff9f01]">+{formatCurrency(whatIfAddonCost.total)}</p>
+                              {whatIfAddonCost.total === 0 && whatIfAddonCost.items.length > 0 && (
+                                <p className="mt-0.5 text-xs text-[#4f6781]">Already covered by existing licenses</p>
+                              )}
+                            </div>
+                            <div className="rounded-xl border border-[#d9ece6] bg-[#f7fcfa] px-4 py-3">
+                              <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">Projected monthly</p>
+                              <p className="mt-1 text-xl font-semibold text-[#0e7c86]">{formatCurrency((resellerBundleTotals?.fullAiSuite ?? 0) + whatIfAddonCost.total)}</p>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
             )}
 
+            {/* Admin view — full breakdown by reseller */}
             {!loading && data?.scope === 'admin' && (
-              <div className="mt-10 space-y-6">
-                {filteredPricingAdminResellers.length === 0 && (
-                  <div className="rounded-xl border border-[#d7e4ee] bg-white px-4 py-6 text-sm/6 text-[#4f6781]">
-                    No sites match the current pricing filters.
+              <div className="rounded-[var(--radius-card)] border border-[#d9ece6] bg-white/96 p-6 shadow-[0_24px_56px_rgb(18_52_88/10%)] sm:p-10">
+                <h2 className="text-lg font-semibold text-[#0b1b2b]">All Reseller Pricing</h2>
+                {data && (
+                  <p className="mt-1 text-sm text-[#4f6781]">
+                    Billing period: {data.period.start_date} to {data.period.end_date}
+                  </p>
+                )}
+
+                <div className="mt-4 grid gap-3 rounded-xl border border-[#d7e4ee] bg-[#f8fbfe] p-4 sm:grid-cols-2 lg:grid-cols-3">
+                  <label className="text-sm/6 font-semibold text-[#123458]">
+                    Search site
+                    <input
+                      type="text"
+                      value={pricingSearchInput}
+                      onChange={(event) => setPricingSearchInput(event.target.value)}
+                      placeholder="Site ID, customer, display, domain"
+                      className="mt-1 block w-full rounded-lg border border-[#d7e4ee] bg-white px-3 py-2 text-sm text-[#0b1b2b]"
+                    />
+                  </label>
+                  <label className="text-sm/6 font-semibold text-[#123458]">
+                    Status
+                    <select
+                      value={pricingStatusFilter}
+                      onChange={(event) => setPricingStatusFilter(event.target.value as SiteStatusFilter)}
+                      className="mt-1 block w-full rounded-lg border border-[#d7e4ee] bg-white px-3 py-2 text-sm text-[#0b1b2b]"
+                    >
+                      <option value="all">All statuses</option>
+                      <option value="enabled">Enabled only</option>
+                      <option value="disabled">Disabled only</option>
+                    </select>
+                  </label>
+                  <label className="text-sm/6 font-semibold text-[#123458]">
+                    Reseller
+                    <select
+                      value={pricingResellerFilter}
+                      onChange={(event) => setPricingResellerFilter(event.target.value)}
+                      className="mt-1 block w-full rounded-lg border border-[#d7e4ee] bg-white px-3 py-2 text-sm text-[#0b1b2b]"
+                    >
+                      <option value="all">All resellers</option>
+                      {adminResellerOptions.map((r) => (
+                        <option key={`pricing-filter-${r.id}`} value={r.id}>
+                          {r.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+
+                {errorMessage && (
+                  <div className="mt-4 max-w-xl rounded-xl border border-[#ff9f01]/35 bg-[#fff7eb] px-4 py-3 text-sm/6 text-[#123458]">
+                    {errorMessage}
                   </div>
                 )}
-                {filteredPricingAdminResellers.map((reseller) => {
-                  const resellerBundleTotals = summarizeSitePricing(reseller.sites)
-                  return (
-                    <div key={`pricing-admin-${reseller.reseller_db_id}`} className="rounded-xl border border-[#d7e4ee] bg-white p-4">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <p className="text-base font-semibold text-[#0b1b2b]">Reseller {reseller.reseller_id}</p>
-                        <p className="text-sm text-[#4f6781]">{reseller.sites.length} sites</p>
-                      </div>
 
-                      <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                        <div className="rounded-lg border border-[#e5eef5] bg-[#fbfdff] px-3 py-2">
-                          <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">Base</p>
-                          <p className="text-sm font-semibold text-[#015596]">{formatCurrency(resellerBundleTotals.domainBase)}</p>
-                        </div>
-                        <div className="rounded-lg border border-[#e5eef5] bg-[#fbfdff] px-3 py-2">
-                          <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">Base+Rec</p>
-                          <p className="text-sm font-semibold text-[#015596]">{formatCurrency(resellerBundleTotals.domainPlusRecording)}</p>
-                        </div>
-                        <div className="rounded-lg border border-[#d9ece6] bg-[#f7fcfa] px-3 py-2">
-                          <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">Full AI</p>
-                          <p className="text-sm font-semibold text-[#0e7c86]">{formatCurrency(resellerBundleTotals.fullAiSuite)}</p>
-                        </div>
-                        <div className="rounded-lg border border-[#d9ece6] bg-[#f7fcfa] px-3 py-2">
-                          <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">Usage-Only</p>
-                          <p className="text-sm font-semibold text-[#0e7c86]">{formatCurrency(resellerBundleTotals.usageOnly)}</p>
-                        </div>
-                      </div>
-
-                      <div className="mt-4 overflow-x-auto rounded-lg border border-[#e5eef5] bg-white">
-                        <table className="min-w-full divide-y divide-[#e5eef5]">
-                          <thead className="bg-[#f4f8fb]">
-                            <tr>
-                              <th className="px-3 py-2 text-left text-xs font-semibold tracking-wide text-[#123458] uppercase">Site ID</th>
-                              <th className="px-3 py-2 text-left text-xs font-semibold tracking-wide text-[#123458] uppercase">Site</th>
-                              <th className="px-3 py-2 text-left text-xs font-semibold tracking-wide text-[#123458] uppercase">Domain</th>
-                              <th className="px-3 py-2 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Users</th>
-                              <th className="px-3 py-2 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Base $</th>
-                              <th className="px-3 py-2 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Base+Rec $</th>
-                              <th className="px-3 py-2 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Full AI $</th>
-                              <th className="px-3 py-2 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Usage-Only $</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-[#eef4f8]">
-                            {reseller.sites.map((site) => {
-                              const bundlePricing = getSiteBundleTotals(site)
-                              return (
-                                <tr key={`pricing-admin-${reseller.reseller_db_id}-${site.site_id}`}>
-                                  <td className="px-3 py-2 text-sm text-[#4f6781]">{site.site_id}</td>
-                                  <td className="px-3 py-2 text-sm text-[#0b1b2b]">{site.customer_name}</td>
-                                  <td className="px-3 py-2 text-sm text-[#0b1b2b]">{site.domain || 'Not configured'}</td>
-                                  <td className="px-3 py-2 text-right text-sm text-[#4f6781]">{formatInteger(site.billing_user_count ?? 0)}</td>
-                                  <td className="px-3 py-2 text-right text-sm text-[#123458]">{formatCurrency(bundlePricing.domainBase)}</td>
-                                  <td className="px-3 py-2 text-right text-sm text-[#123458]">{formatCurrency(bundlePricing.domainPlusRecording)}</td>
-                                  <td className="px-3 py-2 text-right text-sm font-semibold text-[#0e7c86]">{formatCurrency(bundlePricing.fullAiSuite)}</td>
-                                  <td className="px-3 py-2 text-right text-sm font-semibold text-[#0e7c86]">{formatCurrency(getSiteEstimatedBilling(site))}</td>
-                                </tr>
-                              )
-                            })}
-                            {reseller.sites.length === 0 && (
-                              <tr>
-                                <td colSpan={8} className="px-3 py-4 text-center text-sm text-[#4f6781]">
-                                  No sites for this reseller.
-                                </td>
-                              </tr>
-                            )}
-                          </tbody>
-                        </table>
-                      </div>
+                {totals && (
+                  <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                    <div className="rounded-xl border border-[#d7e4ee] bg-[#f4f8fb] px-4 py-3">
+                      <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">Grand Total Reporting</p>
+                      <p className="mt-1 text-xl font-semibold text-[#015596]">{formatCurrency(allBundleTotals.domainBase)}</p>
                     </div>
-                  )
-                })}
+                    <div className="rounded-xl border border-[#d7e4ee] bg-[#f4f8fb] px-4 py-3">
+                      <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">Grand Total + Recording</p>
+                      <p className="mt-1 text-xl font-semibold text-[#015596]">{formatCurrency(allBundleTotals.domainPlusRecording)}</p>
+                    </div>
+                    <div className="rounded-xl border border-[#d9ece6] bg-[#f7fcfa] px-4 py-3">
+                      <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">Grand Total Full Suite</p>
+                      <p className="mt-1 text-xl font-semibold text-[#0e7c86]">{formatCurrency(allBundleTotals.fullAiSuite)}</p>
+                    </div>
+                    <div className="rounded-xl border border-[#d9ece6] bg-[#f7fcfa] px-4 py-3">
+                      <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">Grand Total Usage</p>
+                      <p className="mt-1 text-xl font-semibold text-[#0e7c86]">{formatCurrency(allPricingTotals.usageOnly)}</p>
+                    </div>
+                  </div>
+                )}
+
+                <div className="mt-6 space-y-6">
+                  {filteredPricingAdminResellers.length === 0 && (
+                    <div className="rounded-xl border border-[#d7e4ee] bg-white px-4 py-6 text-sm/6 text-[#4f6781]">
+                      No sites match the current filters.
+                    </div>
+                  )}
+                  {filteredPricingAdminResellers.map((reseller) => {
+                    const resellerBundleTotals = summarizeSitePricing(reseller.sites)
+                    return (
+                      <div key={`pricing-admin-${reseller.reseller_db_id}`} className="rounded-xl border border-[#d7e4ee] bg-white p-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="text-base font-semibold text-[#0b1b2b]">{reseller.reseller_name}</p>
+                          <p className="text-sm text-[#4f6781]">{reseller.sites.length} sites</p>
+                        </div>
+
+                        <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                          <div className="rounded-lg border border-[#e5eef5] bg-[#fbfdff] px-3 py-2">
+                            <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">Reporting</p>
+                            <p className="text-sm font-semibold text-[#015596]">{formatCurrency(resellerBundleTotals.domainBase)}</p>
+                          </div>
+                          <div className="rounded-lg border border-[#e5eef5] bg-[#fbfdff] px-3 py-2">
+                            <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">+ Recording</p>
+                            <p className="text-sm font-semibold text-[#015596]">{formatCurrency(resellerBundleTotals.domainPlusRecording)}</p>
+                          </div>
+                          <div className="rounded-lg border border-[#d9ece6] bg-[#f7fcfa] px-3 py-2">
+                            <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">Full Suite</p>
+                            <p className="text-sm font-semibold text-[#0e7c86]">{formatCurrency(resellerBundleTotals.fullAiSuite)}</p>
+                          </div>
+                          <div className="rounded-lg border border-[#d9ece6] bg-[#f7fcfa] px-3 py-2">
+                            <p className="text-xs font-semibold tracking-wide text-[#123458] uppercase">Usage</p>
+                            <p className="text-sm font-semibold text-[#0e7c86]">{formatCurrency(resellerBundleTotals.usageOnly)}</p>
+                          </div>
+                        </div>
+
+                        <div className="mt-4 overflow-x-auto rounded-lg border border-[#e5eef5] bg-white">
+                          <table className="min-w-full divide-y divide-[#e5eef5]">
+                            <thead className="bg-[#f4f8fb]">
+                              <tr>
+                                <th className="px-3 py-2 text-left text-xs font-semibold tracking-wide text-[#123458] uppercase">Site</th>
+                                <th className="px-3 py-2 text-left text-xs font-semibold tracking-wide text-[#123458] uppercase">Domain</th>
+                                <th className="px-3 py-2 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Users</th>
+                                <th className="px-3 py-2 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Reporting</th>
+                                <th className="px-3 py-2 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">+ Rec</th>
+                                <th className="px-3 py-2 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Full Suite</th>
+                                <th className="px-3 py-2 text-right text-xs font-semibold tracking-wide text-[#123458] uppercase">Usage</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-[#eef4f8]">
+                              {reseller.sites.map((site) => {
+                                const bundlePricing = getSiteBundleTotals(site)
+                                return (
+                                  <tr key={`pricing-admin-${reseller.reseller_db_id}-${site.site_id}`}>
+                                    <td className="px-3 py-2 text-sm text-[#0b1b2b]">{site.customer_name}</td>
+                                    <td className="px-3 py-2 text-sm text-[#4f6781]">{site.domain || '-'}</td>
+                                    <td className="px-3 py-2 text-right text-sm text-[#4f6781]">{formatInteger(site.billing_user_count ?? 0)}</td>
+                                    <td className="px-3 py-2 text-right text-sm text-[#123458]">{formatCurrency(bundlePricing.domainBase)}</td>
+                                    <td className="px-3 py-2 text-right text-sm text-[#123458]">{formatCurrency(bundlePricing.domainPlusRecording)}</td>
+                                    <td className="px-3 py-2 text-right text-sm font-semibold text-[#0e7c86]">{formatCurrency(bundlePricing.fullAiSuite)}</td>
+                                    <td className="px-3 py-2 text-right text-sm font-semibold text-[#0e7c86]">{formatCurrency(getSiteEstimatedBilling(site))}</td>
+                                  </tr>
+                                )
+                              })}
+                              {reseller.sites.length === 0 && (
+                                <tr>
+                                  <td colSpan={7} className="px-3 py-4 text-center text-sm text-[#4f6781]">
+                                    No sites for this reseller.
+                                  </td>
+                                </tr>
+                              )}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
               </div>
             )}
 
-            <div className="mt-10">
-              <h2 className="text-2xl font-semibold tracking-tight text-[#015596]">Pricing PDFs</h2>
-              <p className="mt-2 text-sm/6 text-[#4f6781]">
-                View pricing references directly below or download a copy.
+            {loading && (
+              <div className="rounded-[var(--radius-card)] border border-[#d9ece6] bg-white/96 p-6 shadow-[0_24px_56px_rgb(18_52_88/10%)] sm:p-10">
+                <div className="rounded-xl border border-[#d7e4ee] bg-white px-4 py-6 text-sm/6 text-[#4f6781]">Loading pricing data...</div>
+              </div>
+            )}
+
+            {/* Pricing PDFs */}
+            <div className="rounded-[var(--radius-card)] border border-[#d9ece6] bg-white/96 p-6 shadow-[0_24px_56px_rgb(18_52_88/10%)] sm:p-10">
+              <h2 className="text-lg font-semibold text-[#0b1b2b]">Reference Documents</h2>
+              <p className="mt-1 text-sm text-[#4f6781]">
+                View or download the full pricing sheets.
               </p>
 
-              <div className="mt-4 space-y-6">
+              <div className="mt-5 space-y-6">
                 {PRICING_PDF_DOCUMENTS.map((document) => (
                   <article key={document.filePath} className="rounded-xl border border-[#d7e4ee] bg-[#f8fbfe] p-5">
                     <div className="flex flex-wrap items-start justify-between gap-3">
                       <div>
-                        <h3 className="text-lg font-semibold text-[#123458]">{document.title}</h3>
-                        <p className="mt-2 text-sm/6 text-[#4f6781]">{document.summary}</p>
-                        <p className="mt-3 text-xs font-semibold tracking-wide text-[#123458] uppercase">File: {document.fileName}</p>
+                        <h3 className="text-base font-semibold text-[#123458]">{document.title}</h3>
+                        <p className="mt-1 text-sm/6 text-[#4f6781]">{document.summary}</p>
                       </div>
                       <a
                         href={document.filePath}
@@ -1990,6 +2368,38 @@ export function DashboardHomeSection() {
                 </div>
               )}
             </div>
+          </div>
+        )}
+
+        {activeTab === 'billing' && (
+          <div className="w-full rounded-[var(--radius-card)] border border-[#d9ece6] bg-white/96 p-6 shadow-[0_24px_56px_rgb(18_52_88/10%)] sm:p-10">
+            <Suspense fallback={<div className="flex items-center justify-center py-20 text-sm text-[#4f6781]">Loading billing...</div>}>
+              <BillingTab />
+            </Suspense>
+          </div>
+        )}
+
+        {activeTab === 'admin-invoices' && data?.scope === 'admin' && (
+          <div className="w-full rounded-[var(--radius-card)] border border-[#d9ece6] bg-white/96 p-6 shadow-[0_24px_56px_rgb(18_52_88/10%)] sm:p-10">
+            <Suspense fallback={<div className="flex items-center justify-center py-20 text-sm text-[#4f6781]">Loading invoices...</div>}>
+              <AdminInvoicesTab />
+            </Suspense>
+          </div>
+        )}
+
+        {activeTab === 'admin-pricing' && data?.scope === 'admin' && (
+          <div className="w-full rounded-[var(--radius-card)] border border-[#d9ece6] bg-white/96 p-6 shadow-[0_24px_56px_rgb(18_52_88/10%)] sm:p-10">
+            <Suspense fallback={<div className="flex items-center justify-center py-20 text-sm text-[#4f6781]">Loading pricing config...</div>}>
+              <AdminPricingTab />
+            </Suspense>
+          </div>
+        )}
+
+        {activeTab === 'admin-resellers' && data?.scope === 'admin' && (
+          <div className="w-full rounded-[var(--radius-card)] border border-[#d9ece6] bg-white/96 p-6 shadow-[0_24px_56px_rgb(18_52_88/10%)] sm:p-10">
+            <Suspense fallback={<div className="flex items-center justify-center py-20 text-sm text-[#4f6781]">Loading resellers...</div>}>
+              <AdminResellersTab />
+            </Suspense>
           </div>
         )}
       </Container>
