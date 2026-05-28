@@ -253,14 +253,14 @@ function InvoiceDetail({
               </button>
             </>
           )}
-          {isDraft && !confirmDelete && (
+          {!confirmDelete && (
             <button onClick={() => setConfirmDelete(true)} className="rounded-lg border border-red-200 px-3 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50">
-              Delete draft
+              Delete
             </button>
           )}
-          {isDraft && confirmDelete && (
+          {confirmDelete && (
             <div className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-1.5">
-              <span className="text-xs text-red-600">Delete this draft?</span>
+              <span className="text-xs text-red-600">Delete this invoice?</span>
               <button onClick={handleDelete} disabled={busy} className="rounded bg-red-600 px-2.5 py-0.5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50">
                 {busy ? '...' : 'Yes'}
               </button>
@@ -790,7 +790,9 @@ export function AdminInvoicesTab() {
                   <td className="px-4 py-3">
                     <span className="font-semibold text-[#015596]">{inv.invoice_number || `Draft #${inv.id}`}</span>
                   </td>
-                  <td className="px-4 py-3 text-[#0b1b2b]">{inv.reseller_name ?? resellerMap.get(inv.reseller_db_id) ?? '-'}</td>
+                  <td className="px-4 py-3">
+                    <span className="font-semibold text-[#0b1b2b]">{inv.reseller_name ?? resellerMap.get(inv.reseller_db_id) ?? '-'}</span>
+                  </td>
                   <td className="px-4 py-3 text-[#4f6781]">{fmtDate(inv.billing_period_start)} - {fmtDate(inv.billing_period_end)}</td>
                   <td className="px-4 py-3"><StatusBadge status={inv.status} /></td>
                   <td className="px-4 py-3 text-right tabular-nums font-medium text-[#0b1b2b]">{money(inv.total)}</td>

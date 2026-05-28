@@ -318,3 +318,71 @@ export type UpcomingReseller = {
 export function fetchUpcoming() {
   return apiFetch<{ upcoming: UpcomingReseller[] }>('/api/invoices/upcoming')
 }
+
+// ── Usage Activity ────────────────────────────────────────────
+
+export type UsageDailySummary = {
+  id: number
+  site_id: number
+  site_name: string
+  activity_date: string
+  total_calls: number
+  inbound_calls: number
+  outbound_calls: number
+  internal_calls: number
+  external_calls: number
+  total_call_minutes: number
+  recording_count: number
+  recording_minutes: number
+  transcription_count: number
+  transcription_minutes: number
+}
+
+export type RecordingStorageInfo = {
+  site_id: number
+  site_name: string
+  recording_start_date: string | null
+  retention_days: number | null
+  cumulative_recording_hours: number
+  cumulative_last_updated: string | null
+}
+
+export function fetchUsageActivity(params?: { reseller_id?: number; from_date?: string; to_date?: string; view?: 'daily' | 'weekly' }) {
+  const query = new URLSearchParams()
+  if (params?.reseller_id) query.set('reseller_id', String(params.reseller_id))
+  if (params?.from_date) query.set('from_date', params.from_date)
+  if (params?.to_date) query.set('to_date', params.to_date)
+  if (params?.view) query.set('view', params.view)
+  const qs = query.toString()
+  return apiFetch<{ usage: UsageDailySummary[] }>(`/api/usage/activity${qs ? '?' + qs : ''}`)
+}
+
+export function fetchRecordingStorage(resellerId?: number) {
+  const qs = resellerId ? `?reseller_id=${resellerId}` : ''
+  return apiFetch<{ sites: RecordingStorageInfo[] }>(`/api/usage/recording-storage${qs}`)
+}
+
+// ── Usage Email Config ────────────────────────────────────────
+
+export type UsageEmailConfig = {
+  id: number
+  reseller_id: number
+  recipient_email: string
+  frequency: string
+  send_time_utc: string
+  enabled: boolean
+  last_sent_at: string | null
+}
+
+export function fetchUsageEmailConfig(resellerId?: number) {
+  const qs = resellerId ? `?reseller_id=${resellerId}` : ''
+  return apiFetch<{ configs: UsageEmailConfig[] }>(`/api/usage/email-config${qs}`)
+}
+
+export function upsertUsageEmailConfig(data: { reseller_id?: number; recipient_email: string; frequency: string; enabled: boolean }) {
+  return apiFetch<{ ok: true; config: UsageEmailConfig }>('/api/usage/email-config', {
+    method: 'PUT',
+    headers: JSON_HEADERS,
+    body: JSON.stringify(data),
+  })
+}

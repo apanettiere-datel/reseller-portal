@@ -164,6 +164,12 @@ function getCurrentMonthValue() {
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
 }
 
+function getPriorMonthValue() {
+  const now = new Date()
+  now.setMonth(now.getMonth() - 1)
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
+}
+
 function getTodayDateValue() {
   const now = new Date()
   const year = now.getFullYear()
@@ -631,7 +637,7 @@ export function DashboardHomeSection() {
   const [launchingSiteId, setLaunchingSiteId] = useState<number | null>(null)
   const [data, setData] = useState<UsagePayload | null>(null)
   const [filterMode, setFilterMode] = useState<UsageFilterMode>('month')
-  const [monthInput, setMonthInput] = useState(getCurrentMonthValue())
+  const [monthInput, setMonthInput] = useState(getPriorMonthValue())
   const [customStartInput, setCustomStartInput] = useState(`${new Date().getFullYear()}-01-01`)
   const [customEndInput, setCustomEndInput] = useState(getTodayDateValue())
   const [siteSearchInput, setSiteSearchInput] = useState('')
@@ -652,7 +658,7 @@ export function DashboardHomeSection() {
 
   const [appliedFilter, setAppliedFilter] = useState<UsageFilter>({
     mode: 'month',
-    billingMonth: getCurrentMonthValue(),
+    billingMonth: getPriorMonthValue(),
     startDate: '',
     endDate: '',
   })
@@ -1312,28 +1318,26 @@ export function DashboardHomeSection() {
           </div>
         </div>
 
-        {data && (
+        {data && data.period.billing_month && (
           <div className="mt-6 rounded-xl border border-[#d7e4ee] bg-[#f4f8fb] px-4 py-3 text-sm text-[#123458]">
-            Period: {data.period.start_date} to {data.period.end_date}
-            {data.period.billing_month ? ` (${data.period.billing_month})` : ''}
+            {new Date(data.period.start_date + 'T00:00:00').toLocaleDateString('en-US', { month: 'long', year: 'numeric' })}
+          </div>
+        )}
+        {data && !data.period.billing_month && (
+          <div className="mt-6 rounded-xl border border-[#d7e4ee] bg-[#f4f8fb] px-4 py-3 text-sm text-[#123458]">
+            {new Date(data.period.start_date + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
+            {' to '}
+            {new Date(data.period.end_date + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
+          </div>
+        )}
+        {data?.scope === 'reseller' && (
+          <div className="mt-4 rounded-xl border border-[#d9ece6] bg-[#f7fcfa] px-4 py-3">
+            <p className="text-xs text-[#4f6781]">
+              Use the date picker above to view the current month or any other period.
+            </p>
           </div>
         )}
 
-        {data?.scope === 'reseller' && (
-          <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3">
-            <p className="text-sm font-semibold text-amber-800">How billing works</p>
-            <div className="mt-1 grid gap-2 sm:grid-cols-2">
-              <div className="rounded-lg border border-amber-100 bg-white/60 px-3 py-2">
-                <p className="text-xs font-bold text-amber-700 uppercase">Current Month Usage</p>
-                <p className="mt-0.5 text-xs text-amber-900">The usage shown below is what you are accumulating right now. These charges will appear as <strong>arrears on next month&apos;s invoice</strong>, not this month&apos;s.</p>
-              </div>
-              <div className="rounded-lg border border-amber-100 bg-white/60 px-3 py-2">
-                <p className="text-xs font-bold text-amber-700 uppercase">Previous Month (Arrears)</p>
-                <p className="mt-0.5 text-xs text-amber-900">Your latest invoice includes usage charges from the <strong>previous month</strong> billed in arrears, plus fixed subscription fees for the current month. This is why totals may differ month-to-month.</p>
-              </div>
-            </div>
-          </div>
-        )}
         {data?.scope === 'admin' && (
           <div className="mt-4 rounded-xl border border-[#d9ece6] bg-[#f7fcfa] px-4 py-3 text-sm text-[#4f6781]">
             Usage data for the selected period. Transcription &amp; recording are date-filtered; storage is a live snapshot. Usage charges are billed one month in arrears.
@@ -1406,7 +1410,6 @@ export function DashboardHomeSection() {
             <div className="rounded-xl border border-[#d7e4ee] bg-white p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-base font-semibold text-[#0b1b2b]">Customer Site Access</h2>
-                <p className="text-xs text-[#4f6781]">One-click login with a short-lived token</p>
               </div>
               {siteLaunchError && (
                 <div className="mt-3 rounded-lg border border-[#ff9f01]/35 bg-[#fff7eb] px-3 py-2 text-sm text-[#123458]">{siteLaunchError}</div>
